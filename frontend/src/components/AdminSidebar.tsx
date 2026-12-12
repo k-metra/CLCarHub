@@ -23,6 +23,7 @@ const sections: SidebarSection[] = [
     items: [
       { label: "Bookings", path: "/admin/bookings", icon: "◷" },
       { label: "Rental Operations", path: "/admin/rental-operations", icon: "↗" },
+      { label: "Developer Payout", path: "/admin/developer-payouts", icon: "$" },
       { label: "Expenses", path: "/admin/expenses", icon: "−" },
       { label: "Funds", path: "/admin/funds", icon: "$" },
       { label: "Customers", path: "/admin/customers", icon: "♙" },
