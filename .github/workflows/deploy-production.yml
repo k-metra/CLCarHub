@@ -52,13 +52,6 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/id_ed25519 ~/.ssh/known_hosts
 
-      - name: Upload frontend
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-        run: |
-          rsync -az --delete frontend/dist/ "$DEPLOY_USER@$DEPLOY_HOST:/var/www/clcarhub/frontend/"
-
       - name: Upload backend code
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
@@ -98,3 +91,10 @@ jobs:
           sudo nginx -t
           sudo systemctl reload nginx
           REMOTE
+
+      - name: Upload frontend
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          rsync -az --delete frontend/dist/ "$DEPLOY_USER@$DEPLOY_HOST:/var/www/clcarhub/frontend/"
