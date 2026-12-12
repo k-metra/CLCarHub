@@ -16,6 +16,7 @@ use App\Http\Controllers\Api\PushSubscriptionController;
 use App\Http\Controllers\Api\FleetSettingController;
 use App\Http\Controllers\Api\AuditLogController;
 use App\Http\Controllers\Api\RentalOperationsController;
+use App\Http\Controllers\Api\SecurityDepositController;
 use App\Http\Controllers\Api\PayMongoController;
 use App\Http\Controllers\Api\AddonController;
 use App\Http\Middleware\EnsureRole;
@@ -123,6 +124,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/bookings/{booking}/settle', [BookingController::class, 'settle']);
     Route::post('/bookings/{booking}/refund', [BookingController::class, 'refund']);
     Route::get('/refunds/outstanding', [BookingController::class, 'outstandingRefunds']);
+    Route::middleware(EnsureRole::class.':owner,co_owner,it_management,staff')
+        ->get('/security-deposits/outstanding', [SecurityDepositController::class, 'outstanding']);
     Route::post('/bookings/security-deposits/return-all', [BookingController::class, 'returnAllSecurityDeposits']);
     Route::post('/bookings/{booking}/security-deposit/return', [BookingController::class, 'returnSecurityDeposit']);
     Route::middleware(EnsureRole::class.':owner,co_owner,it_management,staff')->post('/bookings/{booking}/claim', [BookingController::class, 'claim']);
