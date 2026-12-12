@@ -43,6 +43,22 @@ type Customer = {
   address?: string | null;
 };
 
+type PendingSecurityDeposit = Pick<
+  BookingRecord,
+  | "id"
+  | "reference"
+  | "return_at"
+  | "actual_return_at"
+  | "deposit"
+  | "security_deposit_type"
+  | "security_deposit_asset"
+> & {
+  customer?: { name?: string | null } | null;
+  vehicle?: Pick<VehicleRecord, "brand" | "model"> & {
+    images?: Array<{ url: string }>;
+  } | null;
+};
+
 function HostContractTab({ booking, onSaved }: { booking: BookingRecord; onSaved: () => void }) {
   const { showToast } = useToast();
   const details = booking.contract?.host_details ?? {};
@@ -378,7 +394,7 @@ const apiOrigin = (
   import.meta.env.VITE_API_URL ?? "http://localhost:8000/api"
 ).replace(/\/api\/?$/, "");
 
-function vehicleImageUrl(vehicle: VehicleRecord): string | null {
+function vehicleImageUrl(vehicle: { images?: Array<{ url: string }> }): string | null {
   const value = vehicle.images?.[0]?.url;
   if (!value) return null;
   return value.startsWith("http")
@@ -828,6 +844,9 @@ export default function BookingsPage() {
     useState(false);
   const [returningAllSecurityDeposits, setReturningAllSecurityDeposits] =
     useState(false);
+  const [pendingSecurityDepositReturns, setPendingSecurityDepositReturns] =
+    useState<PendingSecurityDeposit[]>([]);
+  const [securityDepositError, setSecurityDepositError] = useState("");
   const [bookingSaving, setBookingSaving] = useState(false);
   const [useLoyaltyReward, setUseLoyaltyReward] = useState(false);
   const [invoiceGenerating, setInvoiceGenerating] = useState(false);
@@ -871,6 +890,23 @@ export default function BookingsPage() {
       setLoading(false);
     }
   }, [bookingsPage, filter, search, sort, includeArchived]);
+  const loadSecurityDeposits = useCallback(async () => {
+    try {
+      const result = await api.get<{ data: PendingSecurityDeposit[] }>(
+        "/security-deposits/outstanding",
+        { params: { include_archived: includeArchived ? 1 : 0 } },
+      );
+      setPendingSecurityDepositReturns(result.data.data);
+      setSecurityDepositError("");
+    } catch (error) {
+      setPendingSecurityDepositReturns([]);
+      setSecurityDepositError(
+        error instanceof Error
+          ? error.message
+          : "Unable to load outstanding security deposits.",
+      );
+    }
+  }, [includeArchived]);
   const updateSearch = (value: string) => {
     setSearch(value);
     setBookingsPage(1);
@@ -891,6 +927,12 @@ export default function BookingsPage() {
     const timer = window.setTimeout(loadBookings, 250);
     return () => window.clearTimeout(timer);
   }, [loadBookings]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadSecurityDeposits();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [loadSecurityDeposits]);
   useEffect(() => {
     Promise.all([
       api.get<Paginated<VehicleRecord>>("/vehicles?per_page=100"),
@@ -1225,6 +1267,7 @@ export default function BookingsPage() {
       );
       setReturnProcessing(null);
       await loadBookings();
+      await loadSecurityDeposits();
       setSelectedBooking({
         ...response.data,
         returnPhotos: returnPhotos(response.data),
@@ -1480,6 +1523,7 @@ export default function BookingsPage() {
       else await api.post("/bookings", payload);
       setShowForm(false);
       loadBookings();
+      void loadSecurityDeposits();
       showToast(
         editing
           ? "Booking updated successfully."
@@ -1514,6 +1558,7 @@ export default function BookingsPage() {
         current?.id === booking.id ? response.data : current,
       );
       const refreshed = await loadBookings();
+      await loadSecurityDeposits();
       const updated = refreshed.find((item) => item.id === booking.id);
       if (updated?.status !== nextStatus)
         throw new Error(
@@ -1697,6 +1742,7 @@ export default function BookingsPage() {
         returnPhotos: returnPhotos(result.data),
       });
       await loadBookings();
+      await loadSecurityDeposits();
       setConfirmingSecurityDepositReturn(false);
       showToast("Security deposit marked as returned.", "success");
     } catch (error) {
@@ -1727,6 +1773,7 @@ export default function BookingsPage() {
         },
       );
       await loadBookings();
+      await loadSecurityDeposits();
       setConfirmingAllSecurityDeposits(false);
       showToast(
         `${result.data.returned} security deposit${result.data.returned === 1 ? "" : "s"} marked as returned.`,
@@ -2132,14 +2179,6 @@ export default function BookingsPage() {
         Number(selectedBooking.additional_charges ?? 0) - ledgerAddonTotal,
       )
     : 0;
-  const pendingSecurityDepositReturns = bookings.filter(
-    (booking) =>
-      booking.status === "complete" &&
-      !booking.security_deposit_returned_at &&
-      (booking.security_deposit_type === "asset"
-        ? Boolean(booking.security_deposit_asset)
-        : Number(booking.deposit ?? 0) > 0),
-  );
   const refundBreakdown = selectedBooking
     ? {
         easytrip: Math.max(
@@ -3960,7 +3999,7 @@ export default function BookingsPage() {
                       type="button"
                       className="group flex min-w-0 items-center gap-3 rounded-md border border-amber-200 bg-white/80 p-3 text-left transition hover:border-[#ff641f] hover:bg-white"
                       key={booking.id}
-                      onClick={() => void openDetails(booking)}
+                      onClick={() => void openDetailsById(booking.id)}
                     >
                       <span className="h-16 w-20 shrink-0 overflow-hidden rounded bg-amber-100">
                         {vehicleImage ? (
@@ -5104,6 +5143,12 @@ export default function BookingsPage() {
             </div>
           )}
           {error && <p className="mt-4 text-sm text-red-600">{error}</p>}
+          {securityDepositError && (
+            <p className="mt-4 border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+              Unable to load outstanding security deposits. The bulk return
+              action is unavailable. {securityDepositError}
+            </p>
+          )}
           <div className="mt-6 grid gap-3 md:grid-cols-[minmax(0,1fr)_180px_140px]">
             <input
               className="w-full border border-black/10 bg-white px-3 py-2.5 text-sm"
