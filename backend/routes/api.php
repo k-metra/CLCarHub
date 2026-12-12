@@ -17,6 +17,7 @@ use App\Http\Controllers\Api\FleetSettingController;
 use App\Http\Controllers\Api\AuditLogController;
 use App\Http\Controllers\Api\RentalOperationsController;
 use App\Http\Controllers\Api\SecurityDepositController;
+use App\Http\Controllers\Api\DeveloperPayoutController;
 use App\Http\Controllers\Api\PayMongoController;
 use App\Http\Controllers\Api\AddonController;
 use App\Http\Middleware\EnsureRole;
@@ -59,6 +60,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::middleware(EnsureRole::class.':owner,co_owner,it_management,staff')->apiResource('discount-codes', \App\Http\Controllers\Api\DiscountCodeController::class)->except(['show']);
     Route::middleware(EnsureRole::class.':owner,co_owner,it_management')->get('/vehicles/{vehicle}/location', [VehicleController::class, 'location']);
     Route::get('/dashboard', [DashboardController::class, 'index']);
+    Route::middleware(EnsureRole::class.':owner,co_owner,it_management,staff')
+        ->get('/developer-payouts', [DeveloperPayoutController::class, 'index']);
     Route::middleware(EnsureRole::class.':owner,co_owner,it_management,staff')
         ->get('/rental-operations', [RentalOperationsController::class, 'index']);
     Route::middleware(EnsureRole::class.':owner,co_owner,it_management')->get('/audit-logs', [AuditLogController::class, 'index']);
