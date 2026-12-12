@@ -9,6 +9,7 @@ import {
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { AdminShell } from "../components/AdminShell";
 import { DateRangeTimePicker, DateTimePicker, type BookedDateRange } from "../components/DateTimePicker";
+import { PaginationControls } from "../components/PaginationControls";
 import api from "../lib/api";
 import { useAuth } from "../lib/AuthContext";
 import type {
@@ -26,6 +27,8 @@ import { LocationPicker } from "../components/LocationPicker";
 import { discountedRental, discountPercent } from "../lib/discounts";
 import { addonPricingLabel } from "../lib/addons";
 import { citiesByProvince, luzonProvinces } from "../lib/philippineLocations";
+
+const bookingsPageSize = 20;
 
 const pickupGarages = [
   { value: "cabuyao", label: "Cabuyao Garage", mapsUrl: "https://www.google.com/maps/search/?api=1&query=CL+CarHub+Cabuyao" },
@@ -729,6 +732,12 @@ export default function BookingsPage() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("");
   const [includeArchived, setIncludeArchived] = useState(false);
+  const [bookingsPage, setBookingsPage] = useState(1);
+  const [bookingPagination, setBookingPagination] = useState({
+    currentPage: 1,
+    lastPage: 1,
+    total: 0,
+  });
   const [sort, setSort] = useState<"priority" | "latest" | "oldest">(
     "priority",
   );
@@ -834,7 +843,11 @@ export default function BookingsPage() {
 
   const loadBookings = useCallback(async () => {
     setLoading(true);
-    const params = new URLSearchParams({ per_page: "100", sort });
+    const params = new URLSearchParams({
+      per_page: String(bookingsPageSize),
+      page: String(bookingsPage),
+      sort,
+    });
     if (search.trim()) params.set("search", search.trim());
     if (filter) params.set("filter", filter);
     if (includeArchived) params.set("include_archived", "1");
@@ -843,6 +856,13 @@ export default function BookingsPage() {
         `/bookings?${params.toString()}`,
       );
       setBookings(result.data.data);
+      setBookingPagination({
+        currentPage: result.data.current_page ?? bookingsPage,
+        lastPage:
+          result.data.last_page ??
+          Math.max(1, Math.ceil(result.data.total / bookingsPageSize)),
+        total: result.data.total,
+      });
       return result.data.data;
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to load bookings");
@@ -850,7 +870,23 @@ export default function BookingsPage() {
     } finally {
       setLoading(false);
     }
-  }, [filter, search, sort, includeArchived]);
+  }, [bookingsPage, filter, search, sort, includeArchived]);
+  const updateSearch = (value: string) => {
+    setSearch(value);
+    setBookingsPage(1);
+  };
+  const updateFilter = (value: string) => {
+    setFilter(value);
+    setBookingsPage(1);
+  };
+  const updateSort = (value: "priority" | "latest" | "oldest") => {
+    setSort(value);
+    setBookingsPage(1);
+  };
+  const updateArchivedFilter = (value: boolean) => {
+    setIncludeArchived(value);
+    setBookingsPage(1);
+  };
   useEffect(() => {
     const timer = window.setTimeout(loadBookings, 250);
     return () => window.clearTimeout(timer);
@@ -5073,12 +5109,12 @@ export default function BookingsPage() {
               className="w-full border border-black/10 bg-white px-3 py-2.5 text-sm"
               placeholder="Search reference, customer, vehicle, or plate..."
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => updateSearch(event.target.value)}
             />
             <select
               className="w-full border border-black/10 bg-white px-3 py-2.5 text-sm"
               value={filter}
-              onChange={(event) => setFilter(event.target.value)}
+              onChange={(event) => updateFilter(event.target.value)}
             >
               <option value="">All bookings</option>
               <option value="pending">Pending</option>
@@ -5095,7 +5131,7 @@ export default function BookingsPage() {
               className="w-full border border-black/10 bg-white px-3 py-2.5 text-sm"
               value={sort}
               onChange={(event) =>
-                setSort(event.target.value as "priority" | "latest" | "oldest")
+                updateSort(event.target.value as "priority" | "latest" | "oldest")
               }
             >
               <option value="priority">Priority &amp; closest departure</option>
@@ -5106,7 +5142,7 @@ export default function BookingsPage() {
               <input
                 type="checkbox"
                 checked={includeArchived}
-                onChange={(event) => setIncludeArchived(event.target.checked)}
+                onChange={(event) => updateArchivedFilter(event.target.checked)}
               />{" "}
               Show archived customer bookings
             </label>
@@ -5318,6 +5354,14 @@ export default function BookingsPage() {
               </tbody>
             </table>
           </div>
+          <PaginationControls
+            currentPage={bookingPagination.currentPage}
+            lastPage={bookingPagination.lastPage}
+            perPage={bookingsPageSize}
+            total={bookingPagination.total}
+            itemLabel="bookings"
+            onPageChange={setBookingsPage}
+          />
         </div>
       </AdminShell>
       {focusedInspectionMedia && (
