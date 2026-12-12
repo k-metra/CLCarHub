@@ -7,7 +7,7 @@ use App\Models\Booking;
 use App\Models\Customer;
 use App\Models\Expense;
 use App\Models\PartnerPayout;
-use Illuminate\Support\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -102,15 +102,19 @@ class DashboardController extends Controller
         ];
     }
 
-    private function statusSummary($query, array $statuses, string $dateColumn, string $operator): array
+    private function statusSummary(Builder $query, array $statuses, string $dateColumn, string $operator): array
     {
-        $rows = (clone $query)
+        $summary = (clone $query)
             ->whereIn('status', $statuses)
             ->when($operator === '>=', fn ($builder) => $builder->where($dateColumn, '>=', now()))
             ->when($operator === '<=', fn ($builder) => $builder->where('pickup_at', '<=', now())->where('return_at', '>', now()))
             ->when($operator === '<', fn ($builder) => $builder->where($dateColumn, '<', now()))
-            ->get(['total_amount']);
+            ->selectRaw('COUNT(*) as count, COALESCE(SUM(total_amount), 0) as receivables')
+            ->first();
 
-        return ['count' => $rows->count(), 'receivables' => (float) $rows->sum('total_amount')];
+        return [
+            'count' => (int) $summary->count,
+            'receivables' => (float) $summary->receivables,
+        ];
     }
 }
