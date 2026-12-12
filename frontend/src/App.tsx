@@ -33,6 +33,7 @@ const AdminVehicleDetailPage = lazy(() => import("./pages/AdminVehicleDetailPage
 const LegalPage = lazy(() => import("./pages/LegalPage"));
 const AuditLogsPage = lazy(() => import("./pages/AuditLogsPage"));
 const RentalOperationsPage = lazy(() => import("./pages/RentalOperationsPage"));
+const DeveloperPayoutPage = lazy(() => import("./pages/DeveloperPayoutPage"));
 const ReviewUsPage = lazy(() => import("./pages/ReviewUsPage"));
 const HostDashboardPage = lazy(() => import("./pages/HostDashboardPage"));
 const HostBookingsPage = lazy(() => import("./pages/HostBookingsPage"));
@@ -112,6 +113,7 @@ export default function App() {
           <Route path="/admin/audit-logs" element={<AuditLogsPage />} />
           <Route path="/admin/bookings" element={<BookingsPage />} />
           <Route path="/admin/rental-operations" element={<RentalOperationsPage />} />
+          <Route path="/admin/developer-payouts" element={<DeveloperPayoutPage />} />
           <Route path="/admin/calendar" element={<CalendarPage />} />
           <Route
             path="/admin/contracts"
