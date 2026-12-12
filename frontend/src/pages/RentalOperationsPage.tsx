@@ -1,15 +1,48 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { AdminShell } from "../components/AdminShell";
+import { PaginationControls } from "../components/PaginationControls";
 import { Skeleton, useToast } from "../components/Ui";
 import api from "../lib/api";
-import type { BookingRecord, Paginated, VehicleRecord } from "../types";
+import type { BookingRecord, VehicleRecord } from "../types";
 
-const activeStatuses = ["pending", "upcoming", "for_handover", "for_delivery", "ongoing", "for_completion"];
-const receivableStatuses = ["upcoming", "ongoing", "complete"];
 const pageSize = 5;
 const peso = new Intl.NumberFormat("en-PH", { style: "currency", currency: "PHP", maximumFractionDigits: 2 });
 const apiOrigin = (import.meta.env.VITE_API_URL ?? "http://localhost:8000/api").replace(/\/api\/?$/, "");
+
+type BookingVehicle = Pick<
+  VehicleRecord,
+  "id" | "name" | "brand" | "model" | "plate_number"
+> & { images?: Array<{ url: string }> };
+type OperationsVehicle = BookingVehicle & Pick<VehicleRecord, "status">;
+type OperationsBooking = Pick<
+  BookingRecord,
+  "id" | "reference" | "status" | "pickup_at" | "return_at"
+> & {
+  customer?: { name?: string } | null;
+  vehicle?: BookingVehicle | null;
+};
+type ReceivableBooking = Pick<
+  BookingRecord,
+  "id" | "reference" | "pickup_at" | "return_at" | "status"
+> & {
+  balance: number;
+  customer?: { name?: string } | null;
+  vehicle?: BookingVehicle | null;
+};
+type RentalOperationsData = {
+  current_bookings: OperationsBooking[];
+  operations_bookings: OperationsBooking[];
+  vehicles: OperationsVehicle[];
+  receivables: {
+    data: ReceivableBooking[];
+    total: number;
+    current_page: number;
+    last_page: number;
+    per_page: number;
+  };
+  outstanding_total: number;
+};
 
 function localDateValue(date = new Date()): string {
   const pad = (value: number) => String(value).padStart(2, "0");
@@ -28,12 +61,12 @@ function bookingTime(value: string) {
   return new Date(value).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
-function vehicleLabel(vehicle?: VehicleRecord) {
+function vehicleLabel(vehicle?: BookingVehicle | null) {
   if (!vehicle) return "Vehicle unavailable";
   return vehicle.name || `${vehicle.brand} ${vehicle.model}`;
 }
 
-function vehicleImage(vehicle?: VehicleRecord) {
+function vehicleImage(vehicle?: BookingVehicle | null) {
   const value = vehicle?.images?.[0]?.url;
   if (!value) return null;
   return value.startsWith("http") ? value : `${apiOrigin}/storage/${value.replace(/^\/+/, "").replace(/^storage\//, "")}`;
@@ -53,7 +86,7 @@ function SectionCard({ children, className = "" }: { children: ReactNode; classN
   return <section className={`border border-black/10 bg-white shadow-sm ${className}`}>{children}</section>;
 }
 
-function BookingList({ title, description, bookings, emptyMessage }: { title: string; description: string; bookings: BookingRecord[]; emptyMessage: string }) {
+function BookingList({ title, description, bookings, emptyMessage }: { title: string; description: string; bookings: OperationsBooking[]; emptyMessage: string }) {
   return (
     <SectionCard className="overflow-hidden">
       <div className="flex items-start justify-between gap-4 border-b border-black/10 p-5">
@@ -94,29 +127,23 @@ export default function RentalOperationsPage() {
   const { showToast } = useToast();
   const today = localDateValue();
   const [selectedDate, setSelectedDate] = useState(today);
-  const [bookings, setBookings] = useState<BookingRecord[]>([]);
-  const [operationsBookings, setOperationsBookings] = useState<BookingRecord[]>([]);
-  const [vehicles, setVehicles] = useState<VehicleRecord[]>([]);
+  const [data, setData] = useState<RentalOperationsData | null>(null);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [bookingResult, operationsResult, vehicleResult] = await Promise.all([
-        api.get<Paginated<BookingRecord>>("/bookings?per_page=100&sort=oldest"),
-        api.get<Paginated<BookingRecord>>(`/bookings?per_page=100&sort=oldest&operations_date=${encodeURIComponent(selectedDate)}`),
-        api.get<Paginated<VehicleRecord>>("/vehicles?per_page=100"),
-      ]);
-      setBookings(bookingResult.data.data);
-      setOperationsBookings(operationsResult.data.data);
-      setVehicles(vehicleResult.data.data.filter(vehicle => vehicle.status !== "archived"));
+      const result = await api.get<RentalOperationsData>("/rental-operations", {
+        params: { operations_date: selectedDate, page },
+      });
+      setData(result.data);
     } catch (error) {
       showToast(error instanceof Error ? error.message : "Unable to load rental operations", "error");
     } finally {
       setLoading(false);
     }
-  }, [selectedDate, showToast]);
+  }, [page, selectedDate, showToast]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => { void loadData(); }, 0);
@@ -127,21 +154,20 @@ export default function RentalOperationsPage() {
     setPage(1);
   };
 
-  const operationalBookings = useMemo(() => bookings.filter(booking => activeStatuses.includes(booking.status)), [bookings]);
-  const operationalDayBookings = useMemo(() => operationsBookings.filter(booking => activeStatuses.includes(booking.status)), [operationsBookings]);
+  const operationalDayBookings = useMemo(
+    () => data?.operations_bookings ?? [],
+    [data],
+  );
+  const vehicles = data?.vehicles ?? [];
   const releases = useMemo(() => operationalDayBookings.filter(booking => sameDay(booking.pickup_at, selectedDate)), [operationalDayBookings, selectedDate]);
   const returns = useMemo(() => operationalDayBookings.filter(booking => sameDay(booking.return_at, selectedDate)), [operationalDayBookings, selectedDate]);
-  const receivables = useMemo(() => bookings.filter(booking => receivableStatuses.includes(booking.status) && Number(booking.balance ?? 0) > 0), [bookings]);
-  const outstandingTotal = receivables.reduce((sum, booking) => sum + Number(booking.balance ?? 0), 0);
-  const currentBookings = useMemo(() => operationalBookings.filter(booking => {
-    const now = new Date();
-    return new Date(booking.pickup_at) <= now && new Date(booking.return_at) > now;
-  }), [operationalBookings]);
+  const receivables = data?.receivables.data ?? [];
+  const outstandingTotal = data?.outstanding_total ?? 0;
+  const currentBookings = data?.current_bookings ?? [];
   const unavailableIds = new Set(currentBookings.map(booking => booking.vehicle?.id).filter((id): id is number => Boolean(id)));
   const unavailableVehicles = vehicles.filter(vehicle => vehicle.status !== "available" || unavailableIds.has(vehicle.id));
   const availableCount = Math.max(0, vehicles.length - unavailableVehicles.length);
-  const totalPages = Math.max(1, Math.ceil(receivables.length / pageSize));
-  const visibleReceivables = receivables.slice((page - 1) * pageSize, page * pageSize);
+  const totalPages = data?.receivables.last_page ?? 1;
   const isTodaySelected = selectedDate === today;
 
   return (
@@ -196,8 +222,15 @@ export default function RentalOperationsPage() {
 
         <SectionCard className="overflow-hidden">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-black/10 p-5"><div><h2 className="font-['Space_Grotesk'] text-xl font-semibold">Outstanding Balances</h2><p className="mt-1 text-sm text-[#777]">Approved bookings with remaining receivables.</p></div><div className="text-right"><p className="text-xs text-[#777]">Total outstanding</p><p className="mt-1 font-['Space_Grotesk'] text-xl font-semibold text-[#d99400]">{peso.format(outstandingTotal)}</p></div></div>
-          <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-sm"><thead className="border-b border-black/10 bg-[#f8f7f5] text-[10px] uppercase tracking-widest text-[#777]"><tr><th className="px-5 py-3">Vehicle</th><th className="px-5 py-3">Renter</th><th className="px-5 py-3">Rental period</th><th className="px-5 py-3">Balance</th><th className="px-5 py-3 text-right">Action</th></tr></thead><tbody>{loading ? <tr><td className="p-5" colSpan={5}><Skeleton className="h-8 w-full" /></td></tr> : visibleReceivables.length === 0 ? <tr><td className="p-8 text-center text-sm text-[#777]" colSpan={5}>No outstanding balances.</td></tr> : visibleReceivables.map(booking => <tr className="border-b border-black/[.06] last:border-0 hover:bg-orange-50" key={booking.id}><td className="px-5 py-4 font-semibold">{vehicleLabel(booking.vehicle)}<span className="mt-1 block text-xs font-normal text-[#777]">{booking.vehicle?.plate_number ?? "—"}</span></td><td className="px-5 py-4">{booking.customer?.name ?? "Customer"}</td><td className="px-5 py-4 text-xs text-[#555]"><span className="block">{bookingDate(booking.pickup_at)} – {bookingDate(booking.return_at)}</span><span className="mt-1 block text-[#999]">{booking.reference}</span></td><td className="px-5 py-4 font-semibold text-[#d99400]">{peso.format(Number(booking.balance ?? 0))}</td><td className="px-5 py-4 text-right"><Link className="inline-flex h-9 items-center border border-black/10 px-3 text-xs font-semibold text-[#555] transition hover:border-[#ff641f] hover:text-[#d94f12]" to={`/admin/bookings?edit=${booking.id}`}>Edit booking</Link></td></tr>)}</tbody></table></div>
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/10 p-4 text-xs text-[#777]"><span>Showing {receivables.length === 0 ? 0 : (page - 1) * pageSize + 1} to {Math.min(page * pageSize, receivables.length)} of {receivables.length} results</span><div className="flex items-center gap-1"><button type="button" className="h-8 w-8 border border-black/10 disabled:opacity-40" disabled={page === 1} onClick={() => setPage(value => value - 1)} aria-label="Previous balances page">‹</button><span className="px-2 font-semibold text-[#555]">{page} / {totalPages}</span><button type="button" className="h-8 w-8 border border-black/10 disabled:opacity-40" disabled={page >= totalPages} onClick={() => setPage(value => value + 1)} aria-label="Next balances page">›</button></div></div>
+          <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-sm"><thead className="border-b border-black/10 bg-[#f8f7f5] text-[10px] uppercase tracking-widest text-[#777]"><tr><th className="px-5 py-3">Vehicle</th><th className="px-5 py-3">Renter</th><th className="px-5 py-3">Rental period</th><th className="px-5 py-3">Balance</th><th className="px-5 py-3 text-right">Action</th></tr></thead><tbody>{loading ? <tr><td className="p-5" colSpan={5}><Skeleton className="h-8 w-full" /></td></tr> : receivables.length === 0 ? <tr><td className="p-8 text-center text-sm text-[#777]" colSpan={5}>No outstanding balances.</td></tr> : receivables.map(booking => <tr className="border-b border-black/[.06] last:border-0 hover:bg-orange-50" key={booking.id}><td className="px-5 py-4 font-semibold">{vehicleLabel(booking.vehicle)}<span className="mt-1 block text-xs font-normal text-[#777]">{booking.vehicle?.plate_number ?? "—"}</span></td><td className="px-5 py-4">{booking.customer?.name ?? "Customer"}</td><td className="px-5 py-4 text-xs text-[#555]"><span className="block">{bookingDate(booking.pickup_at)} – {bookingDate(booking.return_at)}</span><span className="mt-1 block text-[#999]">{booking.reference}</span></td><td className="px-5 py-4 font-semibold text-[#d99400]">{peso.format(Number(booking.balance))}</td><td className="px-5 py-4 text-right"><Link className="inline-flex h-9 items-center border border-black/10 px-3 text-xs font-semibold text-[#555] transition hover:border-[#ff641f] hover:text-[#d94f12]" to={`/admin/bookings?edit=${booking.id}`}>Edit booking</Link></td></tr>)}</tbody></table></div>
+          <PaginationControls
+            currentPage={data?.receivables.current_page ?? 1}
+            lastPage={totalPages}
+            perPage={pageSize}
+            total={data?.receivables.total ?? 0}
+            itemLabel="balances"
+            onPageChange={setPage}
+          />
         </SectionCard>
       </div>
     </AdminShell>
