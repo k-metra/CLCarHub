@@ -137,6 +137,23 @@ export default function AdminDashboardPage() {
         <MetricCard label="Completed bookings" value={data?.summary.complete.count} amount={data?.summary.complete.receivables} color="green" loading={loading} />
       </div>
 
+      <Link
+        className="group block rounded border border-black/10 bg-white p-5 transition hover:border-[#ff641f] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ff641f]"
+        to="/admin/developer-payouts"
+      >
+        <p className="text-xs font-semibold uppercase tracking-widest text-[#ff641f]">
+          Developer payout tracker
+        </p>
+        <div className="mt-2 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+          <p className="text-sm text-[#666]">
+            Review the estimated payout and the customer bookings behind it.
+          </p>
+          <span className="text-sm font-semibold text-[#b74410] group-hover:text-[#842e08]">
+            Open tracker →
+          </span>
+        </div>
+      </Link>
+
       <Card>
         <h3 className="font-semibold">Vehicle availability</h3>
         <div className="mt-4 flex flex-col gap-3 md:flex-row md:items-end">
