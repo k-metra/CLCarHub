@@ -49,7 +49,7 @@ class DeveloperPayoutTest extends TestCase
                 sprintf('CLCH-PAY-%03d', $index + 1),
                 $status,
                 $index === 0 ? null : $customerCreator->id,
-                sprintf('2026-12-%02d 12:00:00', $index + 1),
+                sprintf('2099-12-%02d 12:00:00', $index + 1),
             );
         }
 
@@ -59,16 +59,16 @@ class DeveloperPayoutTest extends TestCase
             'CLCH-PAY-LAST-DAY',
             Booking::COMPLETE,
             $customerCreator->id,
-            '2026-12-31 23:59:59',
+            '2099-12-31 23:59:59',
         );
-        $this->createBooking($customer, $vehicle, 'CLCH-PAY-STAFF', Booking::COMPLETE, $staffCreator->id, '2026-12-20 12:00:00');
-        $this->createBooking($customer, $vehicle, 'CLCH-PAY-REJECTED', Booking::REJECTED, $customerCreator->id, '2026-12-20 12:00:00');
-        $this->createBooking($customer, $vehicle, 'CLCH-PAY-CANCELLED', Booking::CANCELLED, $customerCreator->id, '2026-12-20 12:00:00');
-        $this->createBooking($customer, $vehicle, 'CLCH-PAY-OUTSIDE', Booking::COMPLETE, $customerCreator->id, '2026-11-30 23:59:59');
-        $this->createBooking($customer, $vehicle, 'CLCH-PAY-AFTER', Booking::COMPLETE, $customerCreator->id, '2027-01-01 00:00:00');
+        $this->createBooking($customer, $vehicle, 'CLCH-PAY-STAFF', Booking::COMPLETE, $staffCreator->id, '2099-12-20 12:00:00');
+        $this->createBooking($customer, $vehicle, 'CLCH-PAY-REJECTED', Booking::REJECTED, $customerCreator->id, '2099-12-20 12:00:00');
+        $this->createBooking($customer, $vehicle, 'CLCH-PAY-CANCELLED', Booking::CANCELLED, $customerCreator->id, '2099-12-20 12:00:00');
+        $this->createBooking($customer, $vehicle, 'CLCH-PAY-OUTSIDE', Booking::COMPLETE, $customerCreator->id, '2099-11-30 23:59:59');
+        $this->createBooking($customer, $vehicle, 'CLCH-PAY-AFTER', Booking::COMPLETE, $customerCreator->id, '2100-01-01 00:00:00');
 
         Sanctum::actingAs($owner);
-        $this->getJson('/api/developer-payouts?from=2026-12-01&to=2026-12-31&per_page=3&page=2')
+        $this->getJson('/api/developer-payouts?from=2099-12-01&to=2099-12-31&per_page=3&page=2')
             ->assertOk()
             ->assertJsonPath('rate_per_booking', 60)
             ->assertJsonPath('eligible_count', 8)
@@ -112,8 +112,8 @@ class DeveloperPayoutTest extends TestCase
             'reference' => $reference,
             'customer_id' => $customer->id,
             'vehicle_id' => $vehicle->id,
-            'pickup_at' => '2026-12-25 10:00:00',
-            'return_at' => '2026-12-26 10:00:00',
+            'pickup_at' => '2099-12-25 10:00:00',
+            'return_at' => '2099-12-26 10:00:00',
             'status' => $status,
             'payment_status' => 'unpaid',
             'rental_amount' => 2000,
