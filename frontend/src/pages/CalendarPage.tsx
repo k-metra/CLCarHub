@@ -149,7 +149,7 @@ function BookingCard({ booking, compact = false }: { booking: BookingRecord; com
   const image = imageUrl(booking)
   const tooltip = `${vehicleName(booking)} | ${bookingDate(booking.pickup_at)} - ${bookingDate(booking.return_at)}`
 
-  return <Link className="inline-block rounded focus:outline-none focus:ring-2 focus:ring-[#ff641f]" to={`/admin/bookings?edit=${booking.id}`} title={tooltip} aria-label={`Edit booking: ${tooltip}`}>
+  return <Link className="inline-block rounded focus:outline-none focus:ring-2 focus:ring-[#ff641f]" to={`/admin/bookings?booking=${booking.id}`} title={tooltip} aria-label={`View booking: ${tooltip}`}>
     {image ? (
       <img className={compact ? "h-7 w-10 rounded object-contain md:h-10 md:w-14" : "h-10 w-14 rounded object-contain"} src={image} alt={tooltip} />
     ) : (
