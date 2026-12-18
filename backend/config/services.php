@@ -39,8 +39,10 @@ return [
         'key' => env('RESEND_API_KEY'),
     ],
 
-    'remove_bg' => [
-        'key' => env('REMOVE_BG_API_KEY'),
+    'background_removal' => [
+        'url' => env('BACKGROUND_REMOVAL_URL', 'http://127.0.0.1:7000/api/remove'),
+        'model' => env('BACKGROUND_REMOVAL_MODEL', 'u2net'),
+        'timeout' => env('BACKGROUND_REMOVAL_TIMEOUT', 120),
     ],
 
     'ses' => [
