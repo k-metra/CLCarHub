@@ -432,6 +432,22 @@ sudo chown -R www-data:www-data storage bootstrap/cache
 sudo chmod -R ug+rwx storage bootstrap/cache
 ```
 
+### Outbound email with Resend
+
+The Resend PHP SDK is managed by `composer.json` and `composer.lock`, so the
+API deployment's `composer install` command installs it. To use Resend, set
+these values in the backend's production `.env`:
+
+```dotenv
+MAIL_MAILER=resend
+RESEND_API_KEY=your_resend_api_key
+```
+
+Use a sender address verified with Resend. After changing mail environment
+variables, rebuild Laravel's cached configuration with
+`php artisan config:clear` followed by `php artisan config:cache`. Keep the
+Resend API key out of version control.
+
 Point Nginx to `backend/public`, not the repository root. The API must be served over HTTPS and should be protected by the VPS firewall.
 
 ## Deploying the frontend
