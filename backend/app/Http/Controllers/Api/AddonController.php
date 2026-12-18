@@ -4,14 +4,12 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Addon;
+use App\Services\BackgroundRemovalService;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
-use Illuminate\Support\Str;
 
 class AddonController extends Controller
 {
@@ -37,7 +35,7 @@ class AddonController extends Controller
             : $query->latest()->get());
     }
 
-    public function store(Request $request)
+    public function store(Request $request, BackgroundRemovalService $backgroundRemoval)
     {
         $this->decodeJsonFields($request);
         $data = $request->validate($this->rules());
@@ -47,13 +45,13 @@ class AddonController extends Controller
         $data['rental_quantity'] = $data['is_rental'] ? (int) ($data['rental_quantity'] ?? 1) : 1;
         $data['pricing_tiers'] = $this->validatedPricingTiers($data['pricing_tiers'], (bool) $data['is_rental']);
         $data['status'] = $this->resolvedStatus($data['status'], $data['stock'] ?? null, (bool) $data['is_rental']);
-        $data['image_path'] = $this->storeImage($image, (bool) ($data['remove_background'] ?? false));
+        $data['image_path'] = $this->storeImage($image, (bool) ($data['remove_background'] ?? false), $backgroundRemoval);
         unset($data['remove_background']);
 
         return response()->json(Addon::create($data), 201);
     }
 
-    public function update(Request $request, Addon $addon)
+    public function update(Request $request, Addon $addon, BackgroundRemovalService $backgroundRemoval)
     {
         $this->decodeJsonFields($request);
         $data = $request->validate($this->rules());
@@ -66,8 +64,9 @@ class AddonController extends Controller
         $removeBackground = (bool) ($data['remove_background'] ?? false);
         unset($data['remove_background']);
         if ($image) {
+            $imagePath = $this->storeImage($image, $removeBackground, $backgroundRemoval);
             Storage::disk('public')->delete($addon->image_path);
-            $data['image_path'] = $this->storeImage($image, $removeBackground);
+            $data['image_path'] = $imagePath;
         }
         $addon->update($data);
 
@@ -144,43 +143,19 @@ class AddonController extends Controller
         return ! $isRental && $stock === 0 ? 'out_of_stock' : ($status === 'out_of_stock' && $stock !== 0 ? 'available' : $status);
     }
 
-    private function storeImage(?UploadedFile $image, bool $removeBackground = false): ?string
+    private function storeImage(
+        ?UploadedFile $image,
+        bool $removeBackground,
+        BackgroundRemovalService $backgroundRemoval,
+    ): ?string
     {
         if (! $image) {
             return null;
         }
-        $path = $removeBackground ? $this->removeImageBackground($image) : $image->store('addons', 'public');
+        $path = $removeBackground
+            ? $backgroundRemoval->processAndStore($image, 'addons')
+            : $image->store('addons', 'public');
         abort_unless(is_string($path) && Storage::disk('public')->exists($path), 500, 'The add-on image could not be saved.');
-
-        return $path;
-    }
-
-    private function removeImageBackground(UploadedFile $image): string
-    {
-        $apiKey = config('services.remove_bg.key');
-        abort_if(! is_string($apiKey) || trim($apiKey) === '', 503, 'Background removal is not configured. Disable the option or contact an administrator.');
-
-        $response = Http::timeout(60)
-            ->withHeaders(['X-Api-Key' => $apiKey])
-            ->attach('image_file', $image->get(), $image->getClientOriginalName())
-            ->post('https://api.remove.bg/v1.0/removebg', ['size' => 'auto', 'format' => 'png']);
-
-        if (! $response->successful()) {
-            $status = $response->status();
-            $message = match ($status) {
-                401, 403 => 'The remove.bg API key was rejected. Check the configured key.',
-                402 => 'The remove.bg monthly background-removal limit has been reached.',
-                default => 'Background removal failed. Disable the option or try a different image.',
-            };
-            Log::warning('remove.bg add-on background removal failed', [
-                'status' => $status,
-                'response' => str($response->body())->limit(500)->toString(),
-            ]);
-            abort(502, $message);
-        }
-
-        $path = 'addons/'.Str::uuid().'.png';
-        Storage::disk('public')->put($path, $response->body());
 
         return $path;
     }
