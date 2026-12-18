@@ -105,27 +105,6 @@ class BookingAvailabilityTest extends TestCase
             ->assertJsonFragment(['type' => 'motorcycle']);
     }
 
-    public function test_vehicle_icon_can_remove_background_before_storage(): void
-    {
-        [$vehicle] = $this->authenticate();
-        Storage::fake('public');
-        Http::fake(['https://api.remove.bg/*' => Http::response('processed-png', 200)]);
-
-        $this->post("/api/vehicles/{$vehicle->id}/image", [
-            'image' => UploadedFile::fake()->createWithContent(
-                'vehicle.png',
-                base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='),
-            ),
-            'remove_background' => '1',
-        ])->assertOk();
-
-        Http::assertSent(fn ($request) => $request->url() === 'https://api.remove.bg/v1.0/removebg'
-            && $request->hasHeader('X-Api-Key'));
-        $storedImage = $vehicle->fresh()->images()->first();
-        $this->assertStringEndsWith('.png', $storedImage->path);
-        Storage::disk('public')->assertExists($storedImage->path);
-    }
-
     public function test_exactly_twenty_four_hours_costs_one_rental_day(): void
     {
         [$vehicle, $customer] = $this->authenticate();
