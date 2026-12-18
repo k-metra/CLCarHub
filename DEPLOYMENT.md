@@ -160,13 +160,22 @@ sudo systemctl is-active clcarhub-rembg
 ```
 
 The unit binds to `127.0.0.1:7000` and uses the `u2net` model explicitly; do
-not expose this port publicly. The backend defaults to that local endpoint. If
-the address or timeout needs changing, set `BACKGROUND_REMOVAL_URL`,
-`BACKGROUND_REMOVAL_MODEL`, or `BACKGROUND_REMOVAL_TIMEOUT` in `backend/.env`,
-then run `php artisan config:cache`. Remove the obsolete `REMOVE_BG_API_KEY`
-entry from the production `.env`; no background-removal API key is needed.
-Leave the UI option unchecked if the local service is stopped; a requested
-removal returns an error rather than silently storing an unprocessed image.
+not expose this port publicly. The backend allows up to three background
+removal requests per authenticated user per minute, shared between vehicles
+and add-ons. It also uses a non-waiting global cache lock so only one inference
+can run at a time; requests that exceed either limit receive `429 Too Many
+Requests` with a `Retry-After` header. These controls use Laravel's configured
+cache store, so keep that store shared across app instances if the application
+is ever deployed to multiple VPS nodes. `--max-sessions 1` limits cached model
+sessions, while this backend lock enforces inference concurrency.
+
+The backend defaults to that local endpoint. If the address or timeout needs
+changing, set `BACKGROUND_REMOVAL_URL`, `BACKGROUND_REMOVAL_MODEL`, or
+`BACKGROUND_REMOVAL_TIMEOUT` in `backend/.env`, then run
+`php artisan config:cache`. Remove the obsolete `REMOVE_BG_API_KEY` entry from
+the production `.env`; no background-removal API key is needed. Leave the UI
+option unchecked if the local service is stopped; a requested removal returns
+an error rather than silently storing an unprocessed image.
 
 The `rembg` application is MIT-licensed. U²-Net's authors state that their
 released code and models use Apache-2.0; see the [upstream license and model
