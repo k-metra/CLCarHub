@@ -793,16 +793,9 @@ export default function VehiclesPage() {
                     Remove background automatically (recommended)
                   </label>
                   <span className="mt-2 block text-[11px] text-[#888]">
-                    Drop an image here or click to upload. For better calendar
-                    output, vehicle image should have a transparent background.{" "}
-                    <a
-                      className="text-[#ff641f] underline"
-                      href="https://remove.bg"
-                      target="_blank"
-                      rel="noreferrer"
-                    >
-                      Remove background here.
-                    </a>
+                    Drop an image here or click to upload. Background removal
+                    runs on CL CarHub&apos;s server; vehicle images look best with a
+                    transparent background.
                   </span>
                 </label>
               </div> : <div className="mt-6 grid gap-4 sm:grid-cols-2">
