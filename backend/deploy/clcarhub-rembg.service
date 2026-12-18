@@ -1,0 +1,19 @@
+[Unit]
+Description=CL CarHub local background removal
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+Environment=HOME=/var/lib/clcarhub-rembg
+Environment=REMBG_HOME=/var/lib/clcarhub-rembg
+WorkingDirectory=/var/www/clcarhub/backend
+ExecStart=/opt/clcarhub-rembg/venv/bin/rembg s --host 127.0.0.1 --port 7000 --no-ui --max-sessions 1
+Restart=on-failure
+RestartSec=5
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
