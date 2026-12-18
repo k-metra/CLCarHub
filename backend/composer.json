@@ -12,6 +12,7 @@
         "laravel/socialite": "^5.31",
         "laravel/tinker": "^3.0",
         "minishlink/web-push": "*",
+        "resend/resend-php": "~1.0",
         "socialiteproviders/facebook": "^4.1"
     },
     "require-dev": {
