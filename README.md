@@ -87,6 +87,19 @@ Manage customer reservations throughout their entire lifecycle.
 * Reservation notes
 * Cancellation records
 
+### Admin Booking List
+
+The admin bookings list is server-paginated at 20 records per page. Its page,
+search, status filter, sort order, and archived-booking setting are stored in
+the URL, so reloading restores the same list view. Page and filter changes are
+navigable with browser back and forward; typing in search replaces the current
+URL entry to avoid adding one history entry per keystroke. Changing a filter
+resets the page to the beginning.
+
+Booking edit links open the requested record even when it is outside the
+currently loaded page. Concurrent list requests use a latest-request-wins
+guard so slower responses cannot replace results for a newer page or filter.
+
 ### 👤 Customer Management
 
 Maintain a centralized record of customers who rent vehicles from CL CarHub.
