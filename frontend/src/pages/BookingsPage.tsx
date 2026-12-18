@@ -29,6 +29,15 @@ import { addonPricingLabel } from "../lib/addons";
 import { citiesByProvince, luzonProvinces } from "../lib/philippineLocations";
 
 const bookingsPageSize = 20;
+type BookingListParam =
+  | "page"
+  | "search"
+  | "filter"
+  | "sort"
+  | "include_archived";
+type BookingListParamUpdates = Partial<
+  Record<BookingListParam, string | null>
+>;
 
 const pickupGarages = [
   { value: "cabuyao", label: "Cabuyao Garage", mapsUrl: "https://www.google.com/maps/search/?api=1&query=CL+CarHub+Cabuyao" },
@@ -745,22 +754,16 @@ export default function BookingsPage() {
     discount_structures: [],
     faqs: [],
   });
-  const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState("");
-  const [includeArchived, setIncludeArchived] = useState(false);
-  const [bookingsPage, setBookingsPage] = useState(1);
   const [bookingPagination, setBookingPagination] = useState({
-    currentPage: 1,
     lastPage: 1,
     total: 0,
   });
-  const [sort, setSort] = useState<"priority" | "latest" | "oldest">(
-    "priority",
-  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<number | null>(null);
+  const [editingBookingRecord, setEditingBookingRecord] =
+    useState<BookingRecord | null>(null);
   const [returnProcessing, setReturnProcessing] = useState<{
     booking: BookingRecord;
     stage: "handover" | "return";
@@ -802,6 +805,42 @@ export default function BookingsPage() {
     Record<QuickAddCategory, File[]>
   >({ license: [], secondary_id: [], ltms: [] });
   const [searchParams, setSearchParams] = useSearchParams();
+  const search = searchParams.get("search") ?? "";
+  const filter = searchParams.get("filter") ?? "";
+  const includeArchived = searchParams.get("include_archived") === "1";
+  const requestedSort = searchParams.get("sort");
+  const sort: "priority" | "latest" | "oldest" =
+    requestedSort === "latest" || requestedSort === "oldest"
+      ? requestedSort
+      : "priority";
+  const requestedPage = Number(searchParams.get("page"));
+  const bookingsPage =
+    Number.isSafeInteger(requestedPage) && requestedPage > 0
+      ? requestedPage
+      : 1;
+  const bookingRequestSequence = useRef(0);
+  const editingBooking =
+    editing === null
+      ? null
+      : editingBookingRecord?.id === editing
+        ? editingBookingRecord
+        : (bookings.find((booking) => booking.id === editing) ?? null);
+  const updateBookingListParams = useCallback(
+    (updates: BookingListParamUpdates, replace = false) => {
+      setSearchParams(
+        (current) => {
+          const nextParams = new URLSearchParams(current);
+          Object.entries(updates).forEach(([key, value]) => {
+            if (value === null) nextParams.delete(key);
+            else if (value !== undefined) nextParams.set(key, value);
+          });
+          return nextParams;
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
+  );
   const [pendingStatusChange, setPendingStatusChange] = useState<{
     booking: BookingRecord;
     nextStatus: string;
@@ -861,6 +900,7 @@ export default function BookingsPage() {
   }, [focusedInspectionMedia]);
 
   const loadBookings = useCallback(async () => {
+    const requestId = ++bookingRequestSequence.current;
     setLoading(true);
     const params = new URLSearchParams({
       per_page: String(bookingsPageSize),
@@ -874,22 +914,44 @@ export default function BookingsPage() {
       const result = await api.get<Paginated<BookingRecord>>(
         `/bookings?${params.toString()}`,
       );
+      if (requestId !== bookingRequestSequence.current) {
+        return result.data.data;
+      }
+      const lastPage = Math.max(
+        1,
+        result.data.last_page ??
+          Math.ceil(result.data.total / bookingsPageSize),
+      );
+      if (bookingsPage > lastPage) {
+        updateBookingListParams(
+          { page: lastPage > 1 ? String(lastPage) : null },
+          true,
+        );
+        return result.data.data;
+      }
       setBookings(result.data.data);
       setBookingPagination({
-        currentPage: result.data.current_page ?? bookingsPage,
-        lastPage:
-          result.data.last_page ??
-          Math.max(1, Math.ceil(result.data.total / bookingsPageSize)),
+        lastPage,
         total: result.data.total,
       });
+      setError("");
       return result.data.data;
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Unable to load bookings");
+      if (requestId === bookingRequestSequence.current) {
+        setError(e instanceof Error ? e.message : "Unable to load bookings");
+      }
       throw e;
     } finally {
-      setLoading(false);
+      if (requestId === bookingRequestSequence.current) setLoading(false);
     }
-  }, [bookingsPage, filter, search, sort, includeArchived]);
+  }, [
+    bookingsPage,
+    filter,
+    search,
+    sort,
+    includeArchived,
+    updateBookingListParams,
+  ]);
   const loadSecurityDeposits = useCallback(async () => {
     try {
       const result = await api.get<{ data: PendingSecurityDeposit[] }>(
@@ -907,25 +969,41 @@ export default function BookingsPage() {
       );
     }
   }, [includeArchived]);
-  const updateSearch = (value: string) => {
-    setSearch(value);
-    setBookingsPage(1);
-  };
-  const updateFilter = (value: string) => {
-    setFilter(value);
-    setBookingsPage(1);
-  };
-  const updateSort = (value: "priority" | "latest" | "oldest") => {
-    setSort(value);
-    setBookingsPage(1);
-  };
-  const updateArchivedFilter = (value: boolean) => {
-    setIncludeArchived(value);
-    setBookingsPage(1);
+  const updateSearch = (value: string) =>
+    updateBookingListParams(
+      { search: value.trim() ? value : null, page: null },
+      true,
+    );
+  const updateFilter = (value: string) =>
+    updateBookingListParams({ filter: value || null, page: null });
+  const updateSort = (value: "priority" | "latest" | "oldest") =>
+    updateBookingListParams({
+      sort: value === "priority" ? null : value,
+      page: null,
+    });
+  const updateArchivedFilter = (value: boolean) =>
+    updateBookingListParams({
+      include_archived: value ? "1" : null,
+      page: null,
+    });
+  const changeBookingsPage = (page: number) => {
+    if (
+      !Number.isInteger(page) ||
+      page < 1 ||
+      page > bookingPagination.lastPage
+    ) {
+      return;
+    }
+    updateBookingListParams({ page: page > 1 ? String(page) : null });
   };
   useEffect(() => {
-    const timer = window.setTimeout(loadBookings, 250);
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(() => {
+      void loadBookings().catch(() => undefined);
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      bookingRequestSequence.current += 1;
+    };
   }, [loadBookings]);
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -975,12 +1053,18 @@ export default function BookingsPage() {
     setForm((current) => ({ ...current, [key]: value }));
   const openCreate = () => {
     setEditing(null);
+    setEditingBookingRecord(null);
     setUseLoyaltyReward(false);
     setForm(emptyForm);
     setRouteError("");
     setPaymentsTouched(false);
     setAddCustomer(false);
     setShowForm(true);
+  };
+  const closeBookingForm = () => {
+    setShowForm(false);
+    setEditing(null);
+    setEditingBookingRecord(null);
   };
   const openDetails = useCallback(
     async (booking: BookingRecord) => {
@@ -1323,6 +1407,7 @@ export default function BookingsPage() {
   );
   const openEdit = useCallback((booking: BookingRecord) => {
     setEditing(booking.id);
+    setEditingBookingRecord(booking);
     setUseLoyaltyReward(Boolean(booking.loyalty_reward));
     setRouteError("");
     setPaymentsTouched(false);
@@ -1386,19 +1471,56 @@ export default function BookingsPage() {
     });
     setShowForm(true);
   }, []);
+  const openEditById = useCallback(
+    async (bookingId: number) => {
+      try {
+        const result = await api.get<BookingRecord>(
+          `/bookings/${bookingId}${
+            includeArchived ? "?include_archived=1" : ""
+          }`,
+        );
+        openEdit(result.data);
+      } catch (error) {
+        showToast(
+          error instanceof Error
+            ? error.message
+            : "Unable to load booking for editing",
+          "error",
+        );
+      }
+    },
+    [includeArchived, openEdit, showToast],
+  );
 
   useEffect(() => {
-    const editId = Number(searchParams.get("edit"));
-    const booking = bookings.find((item) => item.id === editId);
-    if (!booking || showForm) return;
-    const timer = window.setTimeout(() => {
-      openEdit(booking);
+    const editParam = searchParams.get("edit");
+    if (editParam === null || showForm) return;
+    const editId = Number(editParam);
+    if (!Number.isSafeInteger(editId) || editId <= 0) {
       const nextParams = new URLSearchParams(searchParams);
       nextParams.delete("edit");
       setSearchParams(nextParams, { replace: true });
+      showToast("Invalid booking link.", "error");
+      return;
+    }
+    const booking = bookings.find((item) => item.id === editId);
+    const timer = window.setTimeout(() => {
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.delete("edit");
+      setSearchParams(nextParams, { replace: true });
+      if (booking) openEdit(booking);
+      else void openEditById(editId);
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [bookings, openEdit, searchParams, setSearchParams, showForm]);
+  }, [
+    bookings,
+    openEdit,
+    openEditById,
+    searchParams,
+    setSearchParams,
+    showForm,
+    showToast,
+  ]);
   useEffect(() => {
     const bookingId = Number(searchParams.get("booking"));
     const booking = bookings.find((item) => item.id === bookingId);
@@ -1462,9 +1584,7 @@ export default function BookingsPage() {
           ),
       ),
     );
-    const currentBooking = editing
-      ? bookings.find((booking) => booking.id === editing)
-      : null;
+    const currentBooking = editingBooking;
     if (
       ["ongoing", "for_completion"].includes(currentBooking?.status ?? "") &&
       form.status === "complete" &&
@@ -1522,7 +1642,9 @@ export default function BookingsPage() {
       if (editing) await api.patch(`/bookings/${editing}`, payload);
       else await api.post("/bookings", payload);
       setShowForm(false);
-      loadBookings();
+      setEditing(null);
+      setEditingBookingRecord(null);
+      void loadBookings().catch(() => undefined);
       void loadSecurityDeposits();
       showToast(
         editing
@@ -1843,9 +1965,6 @@ export default function BookingsPage() {
   const selectedVehicle = vehicles.find(
     (vehicle) => String(vehicle.id) === form.vehicle_id,
   );
-  const editingBooking = editing
-    ? bookings.find((booking) => booking.id === editing)
-    : null;
   useEffect(() => {
     if (!showForm || !selectedVehicle) {
       setBookedDates([]);
@@ -4094,7 +4213,7 @@ export default function BookingsPage() {
                   <button
                     type="button"
                     className="text-2xl text-[#777]"
-                    onClick={() => setShowForm(false)}
+                    onClick={closeBookingForm}
                   >
                     ×
                   </button>
@@ -5124,7 +5243,7 @@ export default function BookingsPage() {
                     type="button"
                     disabled={bookingSaving}
                     className="border border-black/10 px-4 py-2 text-sm disabled:opacity-50"
-                    onClick={() => setShowForm(false)}
+                    onClick={closeBookingForm}
                   >
                     Cancel
                   </button>
@@ -5400,12 +5519,12 @@ export default function BookingsPage() {
             </table>
           </div>
           <PaginationControls
-            currentPage={bookingPagination.currentPage}
-            lastPage={bookingPagination.lastPage}
+            currentPage={bookingsPage}
+            lastPage={Math.max(bookingPagination.lastPage, bookingsPage)}
             perPage={bookingsPageSize}
             total={bookingPagination.total}
             itemLabel="bookings"
-            onPageChange={setBookingsPage}
+            onPageChange={changeBookingsPage}
           />
         </div>
       </AdminShell>
