@@ -4,15 +4,14 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Vehicle;
+use App\Services\BackgroundRemovalService;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\Rule;
 use Illuminate\Support\Facades\Log;
 use Throwable;
 use App\Services\AikaGpsService;
-use Illuminate\Support\Str;
 
 class VehicleController extends Controller
 {
@@ -60,13 +59,13 @@ class VehicleController extends Controller
             ->get();
     }
 
-    public function store(Request $request)
+    public function store(Request $request, BackgroundRemovalService $backgroundRemoval)
     {
         $data = $request->validate($this->rules());
         $image = $data['image'] ?? null;
         unset($data['image']);
         $vehicle = Vehicle::create($data);
-        $this->storeImage($vehicle, $image);
+        $this->storeImage($vehicle, $image, false, $backgroundRemoval);
 
         return response()->json($vehicle->load(['images', 'partner']), 201);
     }
@@ -76,7 +75,7 @@ class VehicleController extends Controller
         return $vehicle->load(['images', 'partner']);
     }
 
-    public function update(Request $request, Vehicle $vehicle)
+    public function update(Request $request, Vehicle $vehicle, BackgroundRemovalService $backgroundRemoval)
     {
         $rules = $this->rules();
         $rules['plate_number'] = ['required', 'string', Rule::unique('vehicles')->ignore($vehicle)];
@@ -85,18 +84,18 @@ class VehicleController extends Controller
         $image = $data['image'] ?? null;
         unset($data['image']);
         $vehicle->update($data);
-        $this->storeImage($vehicle, $image);
+        $this->storeImage($vehicle, $image, false, $backgroundRemoval);
 
         return $vehicle->fresh(['images', 'partner']);
     }
 
-    public function uploadImage(Request $request, Vehicle $vehicle)
+    public function uploadImage(Request $request, Vehicle $vehicle, BackgroundRemovalService $backgroundRemoval)
     {
         $data = $request->validate([
             'image' => ['required', 'image', 'max:20480'],
             'remove_background' => ['sometimes', 'boolean'],
         ]);
-        $this->storeImage($vehicle, $data['image'], (bool) ($data['remove_background'] ?? false));
+        $this->storeImage($vehicle, $data['image'], (bool) ($data['remove_background'] ?? false), $backgroundRemoval);
 
         return $vehicle->fresh(['images', 'partner']);
     }
@@ -224,52 +223,24 @@ class VehicleController extends Controller
         return ['name' => ['nullable', 'string', 'max:100'], 'brand' => ['required', 'string', 'max:100'], 'model' => ['required', 'string', 'max:100'], 'variant' => ['nullable', 'string'], 'year' => ['required', 'integer', 'min:1900', 'max:'.(now()->year + 1)], 'type' => ['required', Rule::in(self::VEHICLE_TYPES)], 'plate_number' => ['required', 'string', 'unique:vehicles,plate_number'], 'aika_device_id' => ['nullable', 'string', 'max:100', 'unique:vehicles,aika_device_id'], 'aika_device_password' => ['nullable', 'string', 'max:255'], 'transmission' => ['required', 'in:manual,automatic'], 'fuel_type' => ['required', 'in:regular_unleaded,premium_95,premium_98,diesel,ev_phev'], 'seats' => ['required', 'integer', 'min:1'], 'color' => ['required', 'string', 'max:50'], 'daily_rate' => ['required', 'numeric', 'min:0'], 'outside_laguna_rate' => ['nullable', 'numeric', 'min:0'], 'twelve_hour_rate' => ['nullable', 'numeric', 'min:0'], 'mileage_limit' => ['nullable', 'integer', 'min:0'], 'hour_extension_rate' => ['nullable', 'numeric', 'min:0'], 'carwash_fee' => ['nullable', 'numeric', 'min:0'], 'security_deposit_fee' => ['nullable', 'numeric', 'min:0'], 'delivery_rate_per_km' => ['nullable', 'numeric', 'min:0'], 'garage_location' => ['nullable', 'in:cabuyao,calamba'], 'ownership' => ['nullable', 'string', 'max:150'], 'partner_id' => ['nullable', 'exists:partners,id'], 'description' => ['nullable', 'string'], 'status' => ['required', 'in:available,maintenance,reserved,rented,unavailable,archived'], 'image' => ['nullable', 'image', 'max:20480']];
     }
 
-    private function storeImage(Vehicle $vehicle, ?UploadedFile $image, bool $removeBackground = false): void
+    private function storeImage(
+        Vehicle $vehicle,
+        ?UploadedFile $image,
+        bool $removeBackground,
+        BackgroundRemovalService $backgroundRemoval,
+    ): void
     {
         if (! $image) {
             return;
         }
 
         $path = $removeBackground
-            ? $this->removeImageBackground($image)
+            ? $backgroundRemoval->processAndStore($image, 'vehicles')
             : $image->store('vehicles', 'public');
         abort_unless(is_string($path) && Storage::disk('public')->exists($path), 500, 'The vehicle image could not be saved. Check storage permissions and disk configuration.');
         $vehicle->images()->whereNull('image_type')->update(['is_primary' => false]);
         $vehicle->images()->create(['path' => $path, 'is_primary' => true, 'image_type' => null]);
         $vehicle->touch();
-    }
-
-    private function removeImageBackground(UploadedFile $image): string
-    {
-        $apiKey = config('services.remove_bg.key');
-        abort_if(! is_string($apiKey) || trim($apiKey) === '', 503, 'Background removal is not configured. Disable the option or contact an administrator.');
-
-        $response = Http::timeout(60)
-            ->withHeaders(['X-Api-Key' => $apiKey])
-            ->attach('image_file', $image->get(), $image->getClientOriginalName())
-            ->post('https://api.remove.bg/v1.0/removebg', [
-                'size' => 'auto',
-                'format' => 'png',
-            ]);
-
-        if (! $response->successful()) {
-            $status = $response->status();
-            $message = match ($status) {
-                401, 403 => 'The remove.bg API key was rejected. Check the configured key.',
-                402 => 'The remove.bg monthly background-removal limit has been reached.',
-                default => 'Background removal failed. Disable the option or try a different image.',
-            };
-            Log::warning('remove.bg background removal failed', [
-                'status' => $status,
-                'response' => str($response->body())->limit(500)->toString(),
-            ]);
-            abort(502, $message);
-        }
-
-        $path = 'vehicles/'.Str::uuid().'.png';
-        Storage::disk('public')->put($path, $response->body());
-
-        return $path;
     }
 
     private function storeGalleryImage(Vehicle $vehicle, UploadedFile $image, string $imageType): void
