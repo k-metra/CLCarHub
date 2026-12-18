@@ -119,6 +119,61 @@ the active PHP-FPM configuration with `php-fpm8.4 -i | grep -E
 The 1 GiB limit is per file. Multiple large videos selected in one request can
 still exceed the 1,100 MB request limit, so upload them in smaller batches.
 
+### Local background removal
+
+Vehicle and add-on uploads can remove image backgrounds using the self-hosted
+`rembg` CPU service. It runs only on localhost and uses the U²-Net model; image
+bytes stay on the CL CarHub server. There is no per-image API charge, but CPU
+usage and processing time depend on the VPS and image dimensions. The `rembg`
+Python package is pinned in `backend/requirements-background-removal.txt`.
+
+For local Windows development, from `backend/` start the service in its own
+PowerShell window:
+
+```powershell
+py -3.13 -m venv .venv-rembg
+.\.venv-rembg\Scripts\python.exe -m pip install -r requirements-background-removal.txt
+$env:REMBG_HOME = Join-Path (Get-Location).Path ".rembg-models"
+.\.venv-rembg\Scripts\rembg.exe d u2net
+.\.venv-rembg\Scripts\rembg.exe s --host 127.0.0.1 --port 7000 --no-ui --max-sessions 1
+```
+
+For the production VPS, install Python 3.12 and create the service environment
+once:
+
+```bash
+sudo apt update
+sudo apt install --yes python3.12 python3.12-venv
+sudo install -d -o www-data -g www-data /var/lib/clcarhub-rembg
+sudo install -d -o root -g root /opt/clcarhub-rembg
+sudo python3.12 -m venv /opt/clcarhub-rembg/venv
+sudo /opt/clcarhub-rembg/venv/bin/python -m pip install --upgrade pip
+sudo /opt/clcarhub-rembg/venv/bin/pip install \
+  -r /var/www/clcarhub/backend/requirements-background-removal.txt
+sudo -u www-data env HOME=/var/lib/clcarhub-rembg REMBG_HOME=/var/lib/clcarhub-rembg \
+  /opt/clcarhub-rembg/venv/bin/rembg d u2net
+sudo install -m 0644 /var/www/clcarhub/backend/deploy/clcarhub-rembg.service \
+  /etc/systemd/system/clcarhub-rembg.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now clcarhub-rembg
+sudo systemctl is-active clcarhub-rembg
+```
+
+The unit binds to `127.0.0.1:7000` and uses the `u2net` model explicitly; do
+not expose this port publicly. The backend defaults to that local endpoint. If
+the address or timeout needs changing, set `BACKGROUND_REMOVAL_URL`,
+`BACKGROUND_REMOVAL_MODEL`, or `BACKGROUND_REMOVAL_TIMEOUT` in `backend/.env`,
+then run `php artisan config:cache`. Remove the obsolete `REMOVE_BG_API_KEY`
+entry from the production `.env`; no background-removal API key is needed.
+Leave the UI option unchecked if the local service is stopped; a requested
+removal returns an error rather than silently storing an unprocessed image.
+
+The `rembg` application is MIT-licensed. U²-Net's authors state that their
+released code and models use Apache-2.0; see the [upstream license and model
+license clarification](https://github.com/xuebinqin/U-2-Net/issues/208). The
+authors also note that the training-dataset licenses are outside their control.
+Review those terms for your use before enabling the model in production.
+
 ## MySQL setup
 
 Create a dedicated database and user. Do not use the MySQL `root` account from the application:
