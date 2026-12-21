@@ -10,7 +10,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { AdminShell } from "../components/AdminShell";
 import { DateRangeTimePicker, DateTimePicker, type BookedDateRange } from "../components/DateTimePicker";
 import { PaginationControls } from "../components/PaginationControls";
-import api from "../lib/api";
+import api, { ApiRequestError } from "../lib/api";
 import { useAuth } from "../lib/AuthContext";
 import type {
   AddonRecord,
@@ -47,9 +47,26 @@ const pickupGarages = [
 type Customer = {
   id: number;
   name: string;
+  first_name?: string | null;
+  middle_name?: string | null;
+  last_name?: string | null;
   email?: string | null;
   phone?: string | null;
   address?: string | null;
+  archived_at?: string | null;
+  user?: {
+    id: number;
+    name: string;
+    first_name?: string | null;
+    middle_name?: string | null;
+    last_name?: string | null;
+    email?: string | null;
+    phone?: string | null;
+  } | null;
+};
+
+type CustomerDuplicateCandidate = Customer & {
+  match_reasons: string[];
 };
 
 type PendingSecurityDeposit = Pick<
@@ -518,6 +535,240 @@ function SearchableSelect<T extends { id: number }>({
   );
 }
 
+function CustomerSearchSelect({
+  value,
+  customers,
+  onChange,
+  onSelect,
+}: {
+  value: string;
+  customers: Customer[];
+  onChange: (value: string) => void;
+  onSelect: (customer: Customer) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<Customer[]>([]);
+  const [page, setPage] = useState(0);
+  const [lastPage, setLastPage] = useState(1);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const requestSequence = useRef(0);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const selected = customers.find((customer) => String(customer.id) === value);
+
+  useEffect(() => {
+    if (!open) return;
+    const requestId = ++requestSequence.current;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({
+        per_page: "20",
+        page: "1",
+        include_archived: "1",
+      });
+      if (query.trim()) params.set("search", query.trim());
+      void api
+        .get<Paginated<Customer>>(`/customers/search?${params.toString()}`)
+        .then((response) => {
+          if (!active || requestSequence.current !== requestId) return;
+          setResults(response.data.data);
+          setPage(response.data.current_page ?? 1);
+          setLastPage(response.data.last_page ?? 1);
+        })
+        .catch((cause) => {
+          if (!active || requestSequence.current !== requestId) return;
+          setError(
+            cause instanceof Error
+              ? cause.message
+              : "Unable to search customers.",
+          );
+        })
+        .finally(() => {
+          if (active && requestSequence.current === requestId) setLoading(false);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [open, query, retry]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutsidePointer = (event: PointerEvent) => {
+      if (!containerRef.current?.contains(event.target as Node)) {
+        requestSequence.current++;
+        setOpen(false);
+        setQuery("");
+        const activeElement = document.activeElement as HTMLElement | null;
+        activeElement?.blur();
+      }
+    };
+    document.addEventListener("pointerdown", handleOutsidePointer);
+    return () =>
+      document.removeEventListener("pointerdown", handleOutsidePointer);
+  }, [open]);
+
+  const loadMore = async () => {
+    if (loading || loadingMore || page >= lastPage) return;
+    const requestId = requestSequence.current;
+    const nextPage = page + 1;
+    const params = new URLSearchParams({
+      per_page: "20",
+      page: String(nextPage),
+      include_archived: "1",
+    });
+    if (query.trim()) params.set("search", query.trim());
+    setLoadingMore(true);
+    setError("");
+    try {
+      const response = await api.get<Paginated<Customer>>(
+        `/customers/search?${params.toString()}`,
+      );
+      if (requestSequence.current !== requestId) return;
+      setResults((current) => {
+        const existingIds = new Set(current.map((customer) => customer.id));
+        return [
+          ...current,
+          ...response.data.data.filter(
+            (customer) => !existingIds.has(customer.id),
+          ),
+        ];
+      });
+      setPage(response.data.current_page ?? nextPage);
+      setLastPage(response.data.last_page ?? lastPage);
+    } catch (cause) {
+      if (requestSequence.current === requestId) {
+        setError(
+          cause instanceof Error
+            ? cause.message
+            : "Unable to load more customers.",
+        );
+      }
+    } finally {
+      if (requestSequence.current === requestId) setLoadingMore(false);
+    }
+  };
+
+  return (
+    <div className="relative" ref={containerRef}>
+      <button
+        type="button"
+        aria-expanded={open}
+        className={`flex min-h-[43px] w-full cursor-pointer items-center gap-3 border bg-white px-3 py-2.5 text-left text-sm ${open ? "border-[#ff641f] ring-1 ring-[#ff641f]" : "border-black/10"}`}
+        onClick={() => {
+          if (open) {
+            requestSequence.current++;
+            setOpen(false);
+            return;
+          }
+          requestSequence.current++;
+          setResults([]);
+          setPage(0);
+          setLastPage(1);
+          setLoadingMore(false);
+          setError("");
+          setLoading(true);
+          setOpen(true);
+        }}
+      >
+        {selected ? (
+          <span className="min-w-0 flex-1">
+            <CustomerOption customer={selected} selected />
+          </span>
+        ) : (
+          <span className="text-[#999]">Search customers</span>
+        )}
+        <span className="text-[#777]">⌄</span>
+      </button>
+      {open && (
+        <div className="absolute inset-x-0 top-full z-30 mt-1 overflow-hidden border border-black/10 bg-white shadow-xl">
+          <input
+            autoFocus
+            className="w-full border-b border-black/10 px-3 py-3 text-sm outline-none"
+            placeholder="Name, account name, email, or phone"
+            value={query}
+            onChange={(event) => {
+              requestSequence.current++;
+              setQuery(event.target.value);
+              setResults([]);
+              setPage(0);
+              setLastPage(1);
+              setLoadingMore(false);
+              setError("");
+              setLoading(true);
+            }}
+          />
+          <div className="max-h-64 overflow-y-auto p-1">
+            {loading ? (
+              <p className="px-3 py-5 text-sm text-[#777]" role="status">
+                Searching customers...
+              </p>
+            ) : results.length === 0 && !error ? (
+              <p className="px-3 py-5 text-sm text-[#777]">
+                No customers found.
+              </p>
+            ) : (
+              results.map((customer) => (
+                <button
+                  type="button"
+                  className="flex w-full cursor-pointer items-center rounded px-2 py-2 text-left hover:bg-[#f8f7f5]"
+                  key={customer.id}
+                  onClick={() => {
+                    onSelect(customer);
+                    onChange(String(customer.id));
+                    setOpen(false);
+                    setQuery("");
+                  }}
+                >
+                  <CustomerOption
+                    customer={customer}
+                    selected={String(customer.id) === value}
+                  />
+                </button>
+              ))
+            )}
+            {error && (
+              <div className="px-3 py-3 text-sm text-red-700" role="alert">
+                <p>{error}</p>
+                <button
+                  type="button"
+                  className="mt-2 cursor-pointer font-semibold underline"
+                  onClick={() => {
+                    requestSequence.current++;
+                    setResults([]);
+                    setPage(0);
+                    setLastPage(1);
+                    setLoadingMore(false);
+                    setError("");
+                    setLoading(true);
+                    setRetry((current) => current + 1);
+                  }}
+                >
+                  Retry search
+                </button>
+              </div>
+            )}
+            {!loading && page < lastPage && (
+              <button
+                type="button"
+                disabled={loadingMore}
+                className="w-full cursor-pointer px-3 py-2 text-sm font-semibold text-[#ff641f] disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => void loadMore()}
+              >
+                {loadingMore ? "Loading customers..." : "Load more customers"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function VehicleOption({
   vehicle,
   selected,
@@ -558,15 +809,33 @@ function CustomerOption({
   customer: Customer;
   selected: boolean;
 }) {
+  const accountName = [
+    customer.user?.first_name,
+    customer.user?.middle_name,
+    customer.user?.last_name,
+  ]
+    .filter((part) => part?.trim())
+    .join(" ") || customer.user?.name;
+  const displayName = customer.name.trim() || accountName || "Unnamed customer";
+  const contact = customer.email || customer.user?.email || customer.phone || customer.user?.phone;
+
   return (
-    <span
-      className={`block truncate ${selected ? "text-[#ff641f]" : "text-[#222]"}`}
-    >
-      <span className="block truncate font-medium">{customer.name}</span>
-      {(customer.email || customer.phone) && (
-        <span className="block truncate text-xs text-[#888]">
-          {customer.email || customer.phone}
+    <span className={`block min-w-0 flex-1 ${selected ? "text-[#ff641f]" : "text-[#222]"}`}>
+      <span className="flex items-center gap-2">
+        <span className="block min-w-0 truncate font-medium">{displayName}</span>
+        {customer.archived_at && (
+          <span className="shrink-0 rounded bg-[#eee] px-1.5 py-0.5 text-[10px] font-semibold uppercase text-[#666]">
+            Archived
+          </span>
+        )}
+      </span>
+      {accountName && accountName.toLocaleLowerCase() !== displayName.toLocaleLowerCase() && (
+        <span className="block truncate text-xs text-[#777]">
+          Account: {accountName}
         </span>
+      )}
+      {contact && (
+        <span className="block truncate text-xs text-[#888]">{contact}</span>
       )}
     </span>
   );
@@ -804,6 +1073,12 @@ export default function BookingsPage() {
   const [newCustomerFiles, setNewCustomerFiles] = useState<
     Record<QuickAddCategory, File[]>
   >({ license: [], secondary_id: [], ltms: [] });
+  const [customerDuplicates, setCustomerDuplicates] = useState<
+    CustomerDuplicateCandidate[] | null
+  >(null);
+  const [checkingCustomerDuplicates, setCheckingCustomerDuplicates] =
+    useState(false);
+  const [savingCustomer, setSavingCustomer] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const search = searchParams.get("search") ?? "";
   const filter = searchParams.get("filter") ?? "";
@@ -1014,7 +1289,6 @@ export default function BookingsPage() {
   useEffect(() => {
     Promise.all([
       api.get<Paginated<VehicleRecord>>("/vehicles?per_page=100"),
-      api.get<Paginated<Customer>>("/customers?per_page=100"),
       api.get<{ funds: FundRecord[] }>("/funds"),
       api.get<{ data: Array<{ booking: BookingRecord; outstanding_amount: number; rfid_refund_credit: number }> }>("/refunds/outstanding"),
       api.get<FleetSettings>("/fleet-settings"),
@@ -1026,7 +1300,6 @@ export default function BookingsPage() {
       .then(
         ([
           vehicleResult,
-          customerResult,
           fundResult,
           refundResult,
           settingsResult,
@@ -1034,7 +1307,6 @@ export default function BookingsPage() {
           accountResult,
         ]) => {
           setVehicles(vehicleResult.data.data);
-          setCustomers(customerResult.data.data);
           setFunds(fundResult.data.funds);
           setOutstandingRefunds(refundResult.data.data.filter((item) => item.outstanding_amount > 0));
           setFleetSettings(settingsResult.data);
@@ -1408,6 +1680,17 @@ export default function BookingsPage() {
   const openEdit = useCallback((booking: BookingRecord) => {
     setEditing(booking.id);
     setEditingBookingRecord(booking);
+    if (booking.customer) {
+      const customerOption: Customer = {
+        ...booking.customer,
+        archived_at: booking.customer.archived_at,
+        user: booking.customer.user,
+      };
+      setCustomers((current) => [
+        customerOption,
+        ...current.filter((customer) => customer.id !== customerOption.id),
+      ]);
+    }
     setUseLoyaltyReward(Boolean(booking.loyalty_reward));
     setRouteError("");
     setPaymentsTouched(false);
@@ -1543,11 +1826,13 @@ export default function BookingsPage() {
     showForm,
   ]);
 
-  const saveCustomer = async () => {
+  const saveCustomer = async (allowDuplicate = false) => {
     const payload = new FormData();
     Object.entries(newCustomer).forEach(([key, value]) => {
       if (value) payload.append(key, value);
     });
+    payload.append("creation_source", "booking");
+    if (allowDuplicate) payload.append("allow_duplicate", "1");
     let attachmentIndex = 0;
     Object.entries(newCustomerFiles).forEach(([category, files]) =>
       files.forEach((file) => {
@@ -1568,6 +1853,107 @@ export default function BookingsPage() {
       address: "",
     });
     setNewCustomerFiles({ license: [], secondary_id: [], ltms: [] });
+    setAddCustomer(false);
+  };
+
+  const reopenDuplicateCandidates = async () => {
+    const result = await api.post<{ data: CustomerDuplicateCandidate[] }>(
+      "/customers/possible-duplicates",
+      newCustomer,
+    );
+    if (result.data.data.length > 0) {
+      setCustomerDuplicates(result.data.data);
+      return true;
+    }
+
+    return false;
+  };
+
+  const checkCustomerDuplicates = async () => {
+    if (checkingCustomerDuplicates || savingCustomer) return;
+    setCheckingCustomerDuplicates(true);
+    try {
+      if (await reopenDuplicateCandidates()) {
+        return;
+      }
+
+      setSavingCustomer(true);
+      await saveCustomer();
+      showToast("Customer added successfully.", "success");
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        try {
+          if (!await reopenDuplicateCandidates()) {
+            showToast(error.message, "error");
+          }
+        } catch (refreshError) {
+          showToast(
+            refreshError instanceof Error
+              ? refreshError.message
+              : "Unable to refresh possible duplicates",
+            "error",
+          );
+        }
+        return;
+      }
+      showToast(
+        error instanceof Error ? error.message : "Unable to check customer duplicates",
+        "error",
+      );
+    } finally {
+      setCheckingCustomerDuplicates(false);
+      setSavingCustomer(false);
+    }
+  };
+
+  const createCustomerDespiteDuplicates = async () => {
+    if (savingCustomer) return;
+    setSavingCustomer(true);
+    try {
+      await saveCustomer(true);
+      setCustomerDuplicates(null);
+      showToast("Customer added successfully.", "success");
+    } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        try {
+          if (!await reopenDuplicateCandidates()) {
+            showToast(error.message, "error");
+          }
+        } catch (refreshError) {
+          showToast(
+            refreshError instanceof Error
+              ? refreshError.message
+              : "Unable to refresh possible duplicates",
+            "error",
+          );
+        }
+        return;
+      }
+      showToast(
+        error instanceof Error ? error.message : "Unable to add customer",
+        "error",
+      );
+    } finally {
+      setSavingCustomer(false);
+    }
+  };
+
+  const selectDuplicateCustomer = (customer: CustomerDuplicateCandidate) => {
+    setCustomers((current) => [
+      customer,
+      ...current.filter((existing) => existing.id !== customer.id),
+    ]);
+    setForm((current) => ({ ...current, customer_id: String(customer.id) }));
+    setNewCustomer({
+      first_name: "",
+      middle_name: "",
+      last_name: "",
+      email: "",
+      phone: "",
+      address: "",
+    });
+    setNewCustomerFiles({ license: [], secondary_id: [], ltms: [] });
+    setCustomerDuplicates(null);
     setAddCustomer(false);
   };
 
@@ -4247,18 +4633,18 @@ export default function BookingsPage() {
                     Customer
                     <div className="mt-2 flex gap-2">
                       <span className="min-w-0 flex-1">
-                        <SearchableSelect
+                        <CustomerSearchSelect
                           value={form.customer_id}
-                          options={customers}
-                          placeholder="Select customer"
                           onChange={(value) => setField("customer_id", value)}
-                          renderLabel={(customer) => customer.name}
-                          renderOption={(customer, selected) => (
-                            <CustomerOption
-                              customer={customer}
-                              selected={selected}
-                            />
-                          )}
+                          customers={customers}
+                          onSelect={(customer) =>
+                            setCustomers((current) => [
+                              customer,
+                              ...current.filter(
+                                (existing) => existing.id !== customer.id,
+                              ),
+                            ])
+                          }
                         />
                       </span>
                       <button
@@ -4338,6 +4724,13 @@ export default function BookingsPage() {
                                     }))
                                   }
                                 />
+                                {newCustomerFiles[category].length > 0 && (
+                                  <span className="mt-1 block text-[11px] text-[#555]">
+                                    {newCustomerFiles[category]
+                                      .map((file) => file.name)
+                                      .join(", ")}
+                                  </span>
+                                )}
                               </label>
                             ),
                           )}
@@ -4345,26 +4738,15 @@ export default function BookingsPage() {
                       </div>
                       <button
                         type="button"
-                        className="mt-3 bg-[#151515] px-4 py-2 text-xs font-bold text-white"
-                        onClick={() =>
-                          saveCustomer()
-                            .then(() =>
-                              showToast(
-                                "Customer added successfully.",
-                                "success",
-                              ),
-                            )
-                            .catch((e) =>
-                              showToast(
-                                e instanceof Error
-                                  ? e.message
-                                  : "Unable to add customer",
-                                "error",
-                              ),
-                            )
-                        }
+                        className="mt-3 cursor-pointer bg-[#151515] px-4 py-2 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                        disabled={checkingCustomerDuplicates || savingCustomer}
+                        onClick={() => void checkCustomerDuplicates()}
                       >
-                        Save customer
+                        {checkingCustomerDuplicates
+                          ? "Checking for matches..."
+                          : savingCustomer
+                            ? "Adding customer..."
+                            : "Check and add customer"}
                       </button>
                     </div>
                   )}
@@ -5528,6 +5910,108 @@ export default function BookingsPage() {
           />
         </div>
       </AdminShell>
+      {customerDuplicates && (
+        <div
+          className="fixed inset-0 z-[130] flex items-center justify-center overflow-y-auto bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="customer-duplicates-title"
+        >
+          <section className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
+            <p className="text-xs font-bold uppercase tracking-widest text-[#ff641f]">
+              Possible duplicate records
+            </p>
+            <h2
+              id="customer-duplicates-title"
+              className="mt-2 text-xl font-semibold"
+            >
+              Similar customer records found
+            </h2>
+            <p className="mt-2 text-sm text-[#666]">
+              Review these records before adding{" "}
+              <span className="font-semibold">
+                {[newCustomer.first_name, newCustomer.middle_name, newCustomer.last_name]
+                  .filter(Boolean)
+                  .join(" ")}
+              </span>
+              . You can use an existing record or continue creating a new one.
+            </p>
+            <ul className="mt-5 space-y-3">
+              {customerDuplicates.map((customer) => {
+                const accountName =
+                  customer.user?.name && customer.user.name !== customer.name
+                    ? customer.user.name
+                    : null;
+                return (
+                  <li
+                    className="rounded border border-black/10 p-4"
+                    key={customer.id}
+                  >
+                    <div className="flex flex-col justify-between gap-3 sm:flex-row">
+                      <div className="min-w-0">
+                        <h3 className="font-semibold">
+                          {customer.name}
+                          {customer.archived_at && (
+                            <span className="ml-2 text-xs font-normal text-[#777]">
+                              Archived
+                            </span>
+                          )}
+                        </h3>
+                        {accountName && (
+                          <p className="mt-1 text-xs text-[#666]">
+                            Account name: {accountName}
+                          </p>
+                        )}
+                        <p className="mt-1 break-words text-sm text-[#666]">
+                          {customer.email || customer.user?.email || "No email"}
+                          {" · "}
+                          {customer.phone || customer.user?.phone || "No phone"}
+                        </p>
+                        <ul className="mt-2 flex flex-wrap gap-2">
+                          {customer.match_reasons.map((reason) => (
+                            <li
+                              className="rounded bg-orange-50 px-2 py-1 text-xs text-[#8a3b13]"
+                              key={reason}
+                            >
+                              {reason}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                      <button
+                        type="button"
+                        className="shrink-0 cursor-pointer self-start bg-[#ff641f] px-3 py-2 text-xs font-bold text-white"
+                        onClick={() => selectDuplicateCustomer(customer)}
+                      >
+                        Use this customer
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+            <div className="mt-6 flex flex-col-reverse justify-end gap-2 sm:flex-row">
+              <button
+                type="button"
+                className="cursor-pointer border border-black/15 px-4 py-2 text-sm"
+                onClick={() => setCustomerDuplicates(null)}
+              >
+                Back to editing
+              </button>
+              <button
+                type="button"
+                className="cursor-pointer bg-[#151515] px-4 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={savingCustomer}
+                onClick={() => void createCustomerDespiteDuplicates()}
+              >
+                {savingCustomer
+                  ? "Adding customer..."
+                  : "Continue creating new customer"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {focusedInspectionMedia && (
         <div
           className="fixed inset-0 z-[120] flex items-center justify-center bg-black/85 p-4"
