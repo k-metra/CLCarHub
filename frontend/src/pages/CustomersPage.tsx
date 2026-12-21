@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AdminShell } from "../components/AdminShell";
 import { DateTimePicker } from "../components/DateTimePicker";
 import { ImageLightbox, RowActions, useToast } from "../components/Ui";
-import api from "../lib/api";
+import { CustomerDuplicateReview } from "../components/CustomerDuplicateReview";
+import api, { ApiRequestError } from "../lib/api";
 import type { BookingRecord, CustomerAttachment, Paginated } from "../types";
 
 const money = new Intl.NumberFormat("en-PH", { style: "currency", currency: "PHP" });
@@ -28,11 +29,15 @@ type Customer = {
   outstanding_balance?: number;
   attachments?: CustomerAttachment[];
   bookings?: BookingRecord[];
-  user?: { name?: string | null; first_name?: string | null; last_name?: string | null; email_verified_at?: string | null; last_login_ip?: string | null; social_accounts?: Array<{ id: number; provider: string; provider_user_id: string; provider_email?: string | null; provider_profile_url?: string | null }> };
+  user?: { name?: string | null; first_name?: string | null; last_name?: string | null; email?: string | null; email_verified_at?: string | null; last_login_ip?: string | null; social_accounts?: Array<{ id: number; provider: string; provider_user_id: string; provider_email?: string | null; provider_profile_url?: string | null }> };
   ip_block_scopes?: string[];
   archived_at?: string | null;
+  creation_source?: string | null;
+  account_linked_at?: string | null;
+  merged_into_customer_id?: number | null;
   loyalty?: { completed_bookings: number; bookings_toward_next_reward: number; bookings_remaining: number; available_rewards: number; reward_description: string };
 };
+type CustomerDuplicateCandidate = Customer & { match_reasons: string[] };
 type CustomerSummary = {
   total_customers: number;
   top_customer: { id: number; name: string; bookings_count: number } | null;
@@ -100,6 +105,9 @@ export default function CustomersPage() {
   const [profile, setProfile] = useState<Customer | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
   const [selectedBooking, setSelectedBooking] = useState<BookingRecord | null>(null);
+  const [duplicateMatches, setDuplicateMatches] = useState<CustomerDuplicateCandidate[] | null>(null);
+  const [duplicateReviewOpen, setDuplicateReviewOpen] = useState(false);
+  const [customerSaving, setCustomerSaving] = useState(false);
 
   const loadCustomers = useCallback(() => {
     setLoading(true);
@@ -194,40 +202,107 @@ export default function CustomersPage() {
     }));
   };
 
-  const saveCustomer = async (event: FormEvent) => {
+  const persistCustomer = async (allowDuplicate = false) => {
+    const payload = new FormData();
+    payload.append("name", compositeName(form));
+    Object.entries(form).forEach(([key, value]) => {
+      if (key !== "attachments" && key !== "name" && value != null)
+        payload.append(key, String(value));
+    });
+    let attachmentIndex = 0;
+    Object.entries(form.attachments).forEach(([category, files]) =>
+      files.forEach((file) => {
+        payload.append(`attachments[${attachmentIndex}][category]`, category);
+        payload.append(`attachments[${attachmentIndex}][file]`, file);
+        attachmentIndex += 1;
+      }),
+    );
+    if (!editing) payload.append("creation_source", "staff");
+    if (allowDuplicate) payload.append("allow_duplicate", "1");
+    if (editing) {
+      payload.append("_method", "PATCH");
+      await api.post(`/customers/${editing}`, payload);
+    } else await api.post("/customers", payload);
+    setShowForm(false);
+    setDuplicateMatches(null);
+    loadCustomers();
+    showToast(
+      editing
+        ? "Customer updated successfully."
+        : "Customer created successfully.",
+      "success",
+    );
+  };
+
+  const checkAndSaveCustomer = async (event: FormEvent) => {
     event.preventDefault();
+    if (customerSaving) return;
+    setCustomerSaving(true);
     try {
-      const payload = new FormData();
-      payload.append("name", compositeName(form));
-      Object.entries(form).forEach(([key, value]) => {
-        if (key !== "attachments" && key !== "name" && value != null)
-          payload.append(key, String(value));
-      });
-      let attachmentIndex = 0;
-      Object.entries(form.attachments).forEach(([category, files]) =>
-        files.forEach((file) => {
-          payload.append(`attachments[${attachmentIndex}][category]`, category);
-          payload.append(`attachments[${attachmentIndex}][file]`, file);
-          attachmentIndex += 1;
-        }),
+      const duplicateResponse = await api.post<{ data: CustomerDuplicateCandidate[] }>(
+        "/customers/possible-duplicates",
+        {
+          first_name: form.first_name,
+          middle_name: form.middle_name,
+          last_name: form.last_name,
+          name: compositeName(form),
+          email: form.email,
+          phone: form.phone,
+          exclude_customer_id: editing,
+        },
       );
-      if (editing) {
-        payload.append("_method", "PATCH");
-        await api.post(`/customers/${editing}`, payload);
-      } else await api.post("/customers", payload);
-      setShowForm(false);
-      loadCustomers();
-      showToast(
-        editing
-          ? "Customer updated successfully."
-          : "Customer created successfully.",
-        "success",
-      );
+      if (duplicateResponse.data.data.length > 0) {
+        setDuplicateMatches(duplicateResponse.data.data);
+        return;
+      }
+
+      await persistCustomer();
     } catch (e) {
+      if (e instanceof ApiRequestError && e.status === 409) {
+        try {
+          const duplicateResponse = await api.post<{ data: CustomerDuplicateCandidate[] }>(
+            "/customers/possible-duplicates",
+            {
+              first_name: form.first_name,
+              middle_name: form.middle_name,
+              last_name: form.last_name,
+              name: compositeName(form),
+              email: form.email,
+              phone: form.phone,
+              exclude_customer_id: editing,
+            },
+          );
+          if (duplicateResponse.data.data.length > 0) {
+            setDuplicateMatches(duplicateResponse.data.data);
+          } else {
+            showToast(e.message, "error");
+          }
+        } catch (refreshError) {
+          showToast(
+            refreshError instanceof Error ? refreshError.message : "Unable to refresh possible duplicates",
+            "error",
+          );
+        }
+      } else {
+        showToast(e instanceof Error ? e.message : "Unable to check customer duplicates", "error");
+      }
+    } finally {
+      setCustomerSaving(false);
+    }
+  };
+
+  const continueCustomerCreation = async () => {
+    if (customerSaving) return;
+    setCustomerSaving(true);
+    try {
+      await persistCustomer(true);
+    } catch (error) {
       showToast(
-        e instanceof Error ? e.message : "Unable to save customer",
+        error instanceof Error ? error.message : "Unable to save customer",
         "error",
       );
+    } finally {
+      setCustomerSaving(false);
     }
   };
 
@@ -371,19 +446,29 @@ export default function CustomersPage() {
               Show archived customers
             </label>
           </div>
-          <button
-            className="bg-[#ff641f] px-5 py-3 text-sm font-bold text-white"
-            onClick={openCreate}
-          >
-            + Add customer
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className="cursor-pointer border border-black/15 px-4 py-3 text-sm font-semibold"
+              onClick={() => setDuplicateReviewOpen(true)}
+            >
+              Review possible duplicates
+            </button>
+            <button
+              type="button"
+              className="cursor-pointer bg-[#ff641f] px-5 py-3 text-sm font-bold text-white"
+              onClick={openCreate}
+            >
+              + Add customer
+            </button>
+          </div>
         </div>
         {error && <p className="mt-4 text-sm text-red-600">{error}</p>}
         {showForm && (
           <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/50 p-4">
             <form
               className="max-h-[85vh] w-full max-w-3xl overflow-y-auto bg-white p-6 shadow-2xl"
-              onSubmit={saveCustomer}
+              onSubmit={(event) => void checkAndSaveCustomer(event)}
             >
               <div className="flex items-center justify-between">
                 <h2 className="font-['Space_Grotesk'] text-2xl font-semibold">
@@ -539,11 +624,72 @@ export default function CustomersPage() {
                 >
                   Cancel
                 </button>
-                <button className="bg-[#151515] px-5 py-2 text-sm font-bold text-white">
-                  Save customer
+                <button
+                  disabled={customerSaving}
+                  className="cursor-pointer bg-[#151515] px-5 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {customerSaving ? "Checking..." : "Check and save customer"}
                 </button>
               </div>
             </form>
+          </div>
+        )}
+        {duplicateMatches && (
+          <div
+            className="fixed inset-0 z-[120] flex items-center justify-center overflow-y-auto bg-black/60 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="customer-create-duplicates-title"
+          >
+            <section className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
+              <p className="text-xs font-bold uppercase tracking-widest text-[#ff641f]">Possible duplicate records</p>
+              <h2 id="customer-create-duplicates-title" className="mt-2 text-xl font-semibold">Review before saving</h2>
+              <p className="mt-2 text-sm text-[#666]">These existing records may belong to the same person. Select an existing profile or continue creating this record.</p>
+              <ul className="mt-4 space-y-3">
+                {duplicateMatches.map((customer) => (
+                  <li key={customer.id} className="rounded border border-black/10 p-4">
+                    <div className="flex flex-col justify-between gap-3 sm:flex-row">
+                      <div className="min-w-0">
+                        <h3 className="font-semibold">{customer.name}{customer.archived_at && <span className="ml-2 text-xs font-normal text-[#777]">Archived</span>}</h3>
+                        <p className="mt-1 break-words text-sm text-[#666]">{customer.email || customer.phone || "No contact details"}</p>
+                        {customer.user?.email && <p className="mt-1 break-all text-xs text-[#777]">Account: {customer.user.email}</p>}
+                        <ul className="mt-2 flex flex-wrap gap-2">
+                          {customer.match_reasons.map((reason) => <li key={reason} className="rounded bg-orange-50 px-2 py-1 text-xs text-[#8a3b13]">{reason}</li>)}
+                        </ul>
+                      </div>
+                      <button
+                        type="button"
+                        className="cursor-pointer self-start bg-[#ff641f] px-3 py-2 text-xs font-bold text-white"
+                        onClick={() => {
+                          setShowForm(false);
+                          setDuplicateMatches(null);
+                          void openProfile(customer);
+                        }}
+                      >
+                        Use existing profile
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-6 flex flex-col-reverse justify-end gap-2 sm:flex-row">
+                <button
+                  type="button"
+                  className="cursor-pointer border border-black/15 px-4 py-2 text-sm"
+                  onClick={() => setDuplicateMatches(null)}
+                >
+                  Back to editing
+                </button>
+                <button
+                  type="button"
+                  disabled={customerSaving}
+                  className="cursor-pointer bg-[#151515] px-4 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                  onClick={() => void continueCustomerCreation()}
+                >
+                  {customerSaving ? "Saving..." : "Continue creating customer"}
+                </button>
+              </div>
+            </section>
           </div>
         )}
         <div className="mt-6 sm:hidden">
@@ -684,6 +830,12 @@ export default function CustomersPage() {
             </section>
           </div>
         )}
+        <CustomerDuplicateReview
+          open={duplicateReviewOpen}
+          onClose={() => setDuplicateReviewOpen(false)}
+          onChanged={loadCustomers}
+          showToast={showToast}
+        />
       </div>
     </AdminShell>
   );
