@@ -641,7 +641,7 @@ export default function CustomersPage() {
             aria-modal="true"
             aria-labelledby="customer-create-duplicates-title"
           >
-            <section className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
+            <section className="theme-surface max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
               <p className="text-xs font-bold uppercase tracking-widest text-[#ff641f]">Possible duplicate records</p>
               <h2 id="customer-create-duplicates-title" className="mt-2 text-xl font-semibold">Review before saving</h2>
               <p className="mt-2 text-sm text-[#666]">These existing records may belong to the same person. Select an existing profile or continue creating this record.</p>
