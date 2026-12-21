@@ -5917,7 +5917,7 @@ export default function BookingsPage() {
           aria-modal="true"
           aria-labelledby="customer-duplicates-title"
         >
-          <section className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
+          <section className="theme-surface max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
             <p className="text-xs font-bold uppercase tracking-widest text-[#ff641f]">
               Possible duplicate records
             </p>
