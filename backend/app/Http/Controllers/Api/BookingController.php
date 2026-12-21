@@ -28,6 +28,7 @@ use App\Services\DiscountCodeService;
 use App\Services\StaffAssignmentSmsService;
 use App\Services\PartnerAssignmentSmsService;
 use App\Services\PartnerEarningService;
+use App\Services\CustomerDeduplicationService;
 
 class BookingController extends Controller
 {
@@ -954,7 +955,7 @@ class BookingController extends Controller
         $pickupRule = $updating ? ['sometimes', 'date'] : ['required', 'date'];
         $returnRule = $updating ? ['sometimes', 'date', 'after:pickup_at'] : ['required', 'date', 'after:pickup_at'];
         return [
-            'customer_id' => [$updating ? 'sometimes' : 'required', 'exists:customers,id'],
+            'customer_id' => [$updating ? 'sometimes' : 'required', Rule::exists('customers', 'id')->whereNull('merged_into_customer_id')],
             'vehicle_id' => [$updating ? 'sometimes' : 'required', 'exists:vehicles,id'],
             'is_extension' => ['sometimes', 'boolean'],
             'extension_pricing_mode' => ['sometimes', 'nullable', Rule::in(['hourly', 'twelve_hour'])],
@@ -998,17 +999,24 @@ class BookingController extends Controller
             $partner = $user->partner;
             if ($partner) {
                 $customer = Customer::query()
+                    ->whereNull('merged_into_customer_id')
                     ->where(function ($query) use ($partner) {
                         $query->where('user_id', $partner->user_id)
                             ->orWhere(function ($query) use ($partner) {
-                                $query->whereNull('user_id')->where('email', $partner->email);
+                                $query->whereNull('user_id')
+                                    ->whereRaw('LOWER(TRIM(email)) = ?', [strtolower(trim($partner->email))]);
                             });
                     })
                     ->first();
 
                 if ($customer) {
-                    $customer->update(['user_id' => $user->id]);
+                    $customer->update(['user_id' => $user->id, 'account_linked_at' => now()]);
                 } else {
+                    abort_if(
+                        app(CustomerDeduplicationService::class)->hasMergedRecordForEmail($partner->email),
+                        409,
+                        'This email belongs to a merged customer profile. Reconcile the customer record before booking.',
+                    );
                     $customer = Customer::create([
                         'user_id' => $user->id,
                         'name' => $partner->name,
@@ -1018,6 +1026,8 @@ class BookingController extends Controller
                         'email' => $partner->email,
                         'phone' => $partner->contact_number,
                         'address' => $partner->address,
+                        'creation_source' => 'partner',
+                        'account_linked_at' => now(),
                     ]);
                 }
             }
