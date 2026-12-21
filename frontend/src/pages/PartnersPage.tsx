@@ -2,12 +2,13 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AdminShell } from "../components/AdminShell";
 import { RowActions, useToast } from "../components/Ui";
 import { useNavigate } from "react-router-dom";
-import api from "../lib/api";
+import api, { ApiRequestError } from "../lib/api";
 import { formatPartnerName } from "../lib/partners";
 import type { Paginated, PartnerRecord } from "../types";
 
 type PartnerForm = Omit<PartnerRecord, "id" | "vehicles_count" | "host_access_status" | "user">;
 type AccountCandidate = { id: number; name: string; email: string; username?: string | null; role: string; status: string };
+type PartnerCustomerCandidate = { id: number; name: string; email?: string | null; phone?: string | null; archived_at?: string | null; user?: { email?: string | null } | null; match_reasons: string[] };
 const emptyForm: PartnerForm = {
   name: "",
   first_name: "",
@@ -29,6 +30,8 @@ export default function PartnersPage() {
   const [form, setForm] = useState<PartnerForm>(emptyForm);
   const [editing, setEditing] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
+  const [partnerDuplicates, setPartnerDuplicates] = useState<PartnerCustomerCandidate[] | null>(null);
+  const [partnerSaving, setPartnerSaving] = useState(false);
   const [provisioning, setProvisioning] = useState<PartnerRecord | null>(null);
   const [provisionMode, setProvisionMode] = useState<"account" | "invitation">("account");
   const [accountSearch, setAccountSearch] = useState("");
@@ -51,27 +54,88 @@ export default function PartnersPage() {
   useEffect(() => {
     load();
   }, [load]);
-  const save = async (event: FormEvent) => {
-    event.preventDefault();
+  const persistPartner = async (allowCustomerDuplicate = false) => {
     try {
+      const payload = {
+        ...form,
+        name: undefined,
+        commission_value: Number(form.commission_value),
+        ...(allowCustomerDuplicate ? { allow_customer_duplicate: true } : {}),
+      };
       if (editing)
         await api.put(`/partners/${editing}`, {
-          ...form,
-          name: undefined,
-          commission_value: Number(form.commission_value),
+          ...payload,
         });
       else
-        await api.post("/partners", {
-          ...form,
-          name: undefined,
-          commission_value: Number(form.commission_value),
-        });
+        await api.post("/partners", payload);
       setShowForm(false);
       setEditing(null);
       setForm(emptyForm);
+      setPartnerDuplicates(null);
       load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to save partner");
+      throw e;
+    }
+  };
+
+  const save = async (event: FormEvent) => {
+    event.preventDefault();
+    if (partnerSaving) return;
+    setPartnerSaving(true);
+    try {
+      if (!editing) {
+        const duplicates = await api.post<{ data: PartnerCustomerCandidate[] }>(
+          "/customers/possible-duplicates",
+          {
+            first_name: form.first_name,
+            middle_name: form.middle_name,
+            last_name: form.last_name,
+            email: form.email,
+            phone: form.contact_number,
+          },
+        );
+        if (duplicates.data.data.length > 0) {
+          setPartnerDuplicates(duplicates.data.data);
+          return;
+        }
+      }
+      await persistPartner();
+    } catch (e) {
+      if (e instanceof ApiRequestError && e.status === 409) {
+        try {
+          const duplicates = await api.post<{ data: PartnerCustomerCandidate[] }>(
+            "/customers/possible-duplicates",
+            {
+              first_name: form.first_name,
+              middle_name: form.middle_name,
+              last_name: form.last_name,
+              email: form.email,
+              phone: form.contact_number,
+            },
+          );
+          if (duplicates.data.data.length > 0) setPartnerDuplicates(duplicates.data.data);
+          else setError(e.message);
+        } catch (refreshError) {
+          setError(refreshError instanceof Error ? refreshError.message : "Unable to refresh possible duplicates");
+        }
+      } else {
+        setError(e instanceof Error ? e.message : "Unable to save partner");
+      }
+    } finally {
+      setPartnerSaving(false);
+    }
+  };
+
+  const continuePartnerCreation = async () => {
+    if (partnerSaving) return;
+    setPartnerSaving(true);
+    try {
+      await persistPartner(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to save partner");
+    } finally {
+      setPartnerSaving(false);
     }
   };
   const edit = (partner: PartnerRecord) => {
@@ -205,10 +269,12 @@ export default function PartnersPage() {
       <div className="mt-8 border border-black/10 bg-white p-4 md:p-6">
         <div className="flex justify-end">
           <button
-            className="bg-[#ff641f] px-5 py-3 text-sm font-bold text-white"
+            type="button"
+            className="cursor-pointer bg-[#ff641f] px-5 py-3 text-sm font-bold text-white"
             onClick={() => {
               setEditing(null);
               setForm(emptyForm);
+              setPartnerDuplicates(null);
               setShowForm(true);
             }}
           >
@@ -331,11 +397,41 @@ export default function PartnersPage() {
                 >
                   Cancel
                 </button>
-                <button className="bg-[#151515] px-5 py-2 text-sm font-bold text-white">
-                  Save partner
+                <button disabled={partnerSaving} className="cursor-pointer bg-[#151515] px-5 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">
+                  {partnerSaving ? "Checking..." : "Check and save partner"}
                 </button>
               </div>
             </form>
+          </div>
+        )}
+        {partnerDuplicates && (
+          <div
+            className="fixed inset-0 z-[120] flex items-center justify-center overflow-y-auto bg-black/60 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="partner-duplicate-warning-title"
+          >
+            <section className="max-h-[calc(100dvh-2rem)] w-full max-w-2xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
+              <p className="text-xs font-bold uppercase tracking-widest text-[#ff641f]">Possible customer matches</p>
+              <h2 id="partner-duplicate-warning-title" className="mt-2 text-xl font-semibold">Review before adding this partner</h2>
+              <p className="mt-2 text-sm text-[#666]">Adding a partner also creates a customer profile. These records may already represent the same person. Continue only if this new profile is intentional.</p>
+              <ul className="mt-4 space-y-3">
+                {partnerDuplicates.map((customer) => (
+                  <li key={customer.id} className="rounded border border-black/10 p-4">
+                    <p className="font-semibold">{customer.name}{customer.archived_at && <span className="ml-2 text-xs font-normal text-[#777]">Archived</span>}</p>
+                    <p className="mt-1 break-words text-sm text-[#666]">{customer.email || customer.phone || "No contact details"}</p>
+                    {customer.user?.email && <p className="mt-1 break-all text-xs text-[#777]">Linked login: {customer.user.email}</p>}
+                    <ul className="mt-2 flex flex-wrap gap-2">{customer.match_reasons.map((reason) => <li key={reason} className="rounded bg-orange-50 px-2 py-1 text-xs text-[#8a3b13]">{reason}</li>)}</ul>
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-6 flex flex-col-reverse justify-end gap-2 sm:flex-row">
+                <button type="button" className="cursor-pointer border border-black/15 px-4 py-2 text-sm" onClick={() => setPartnerDuplicates(null)}>Back to editing</button>
+                <button type="button" disabled={partnerSaving} className="cursor-pointer bg-[#151515] px-4 py-2 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50" onClick={() => void continuePartnerCreation()}>
+                  {partnerSaving ? "Saving..." : "Continue and create partner profile"}
+                </button>
+              </div>
+            </section>
           </div>
         )}
         {provisioning && (
