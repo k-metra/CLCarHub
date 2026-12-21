@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Customer;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
@@ -12,6 +13,12 @@ use App\Models\Booking;
 use App\Models\IpBlock;
 use App\Services\CustomerPhoneVerificationService;
 use App\Services\CustomerLoyaltyService;
+use App\Services\CustomerDeduplicationService;
+use App\Services\CustomerMergeService;
+use App\Models\CustomerMerge;
+use Illuminate\Pagination\LengthAwarePaginator;
+use App\Support\AuditLogger;
+use Illuminate\Validation\Rule;
 
 class CustomerController extends Controller
 {
@@ -139,12 +146,14 @@ class CustomerController extends Controller
 
     public function index(Request $request)
     {
-        $customers = Customer::with(['user:id,name,first_name,last_name,email,email_verified_at,last_login_ip', 'user.socialAccounts:id,user_id,provider,provider_user_id,provider_email,provider_profile_url', 'attachments', 'bookings' => fn ($query) => $query
+        $this->requireCustomerStaff($request);
+        $customers = Customer::with(['user:id,name,first_name,middle_name,last_name,email,phone,email_verified_at,last_login_ip', 'user.socialAccounts:id,user_id,provider,provider_user_id,provider_email,provider_profile_url', 'attachments', 'bookings' => fn ($query) => $query
             ->whereNotIn('status', ['cancelled', 'rejected'])
             ->with('payments')])
             ->withCount(['bookings' => fn ($query) => $query->whereNotIn('status', ['cancelled', 'rejected'])])
+            ->whereNull('merged_into_customer_id')
             ->when(! $request->boolean('include_archived'), fn ($query) => $query->whereNull('archived_at'))
-            ->when($request->search, fn ($q, $s) => $q->where(fn ($q) => $q->where('name', 'like', "%$s%")->orWhere('email', 'like', "%$s%")->orWhere('phone', 'like', "%$s%")))
+            ->when($request->filled('search'), fn ($query) => $this->applySearch($query, trim((string) $request->input('search'))))
             ->latest()
             ->paginate(min(100, max(1, (int) $request->input('per_page', 15))));
 
@@ -159,13 +168,225 @@ class CustomerController extends Controller
         return $customers;
     }
 
-    public function summary()
+    public function search(Request $request)
     {
+        $this->requireCustomerStaff($request);
+        return Customer::query()
+            ->select(['id', 'user_id', 'name', 'first_name', 'middle_name', 'last_name', 'email', 'phone', 'archived_at', 'created_at'])
+            ->with('user:id,name,first_name,middle_name,last_name,username,email,phone')
+            ->whereNull('merged_into_customer_id')
+            ->when(! $request->boolean('include_archived'), fn ($query) => $query->whereNull('archived_at'))
+            ->when($request->filled('search'), fn ($query) => $this->applySearch($query, trim((string) $request->input('search'))))
+            ->latest()
+            ->orderByDesc('id')
+            ->paginate(min(100, max(1, (int) $request->input('per_page', 20))));
+    }
+
+    public function possibleDuplicates(Request $request, CustomerDeduplicationService $deduplication)
+    {
+        $this->requireCustomerStaff($request);
+        $data = $request->validate([
+            'first_name' => ['required', 'string', 'min:2', 'max:100'],
+            'middle_name' => ['nullable', 'string', 'max:100'],
+            'last_name' => ['required', 'string', 'min:2', 'max:100'],
+            'email' => ['nullable', 'email', 'max:255'],
+            'phone' => ['nullable', 'string', 'max:40'],
+            'exclude_customer_id' => ['nullable', 'integer', 'exists:customers,id'],
+        ]);
+        $duplicates = $deduplication->findForInput($data, isset($data['exclude_customer_id']) ? (int) $data['exclude_customer_id'] : null);
+
+        return response()->json(['data' => $duplicates, 'total' => $duplicates->count()]);
+    }
+
+    public function duplicateCandidates(
+        Request $request,
+        CustomerDeduplicationService $deduplication,
+        CustomerMergeService $merges,
+    ): LengthAwarePaginator {
+        $this->requireCustomerStaff($request);
+        $page = max(1, (int) $request->input('page', 1));
+        $perPage = min(50, max(1, (int) $request->input('per_page', 20)));
+        $candidates = $deduplication->scan();
+        $includeDismissed = $request->boolean('include_dismissed');
+        $dismissed = DB::table('customer_duplicate_reviews')
+            ->get(['customer_low_id', 'customer_high_id'])
+            ->mapWithKeys(fn ($review) => ["{$review->customer_low_id}:{$review->customer_high_id}" => true]);
+        $candidates = $candidates->reject(function (array $candidate) use ($dismissed, $includeDismissed): bool {
+            $ids = [
+                (int) $candidate['customer']['id'],
+                (int) $candidate['possible_duplicate']['id'],
+            ];
+            sort($ids);
+
+            return $dismissed->has("{$ids[0]}:{$ids[1]}") !== $includeDismissed;
+        })->sortBy(fn (array $candidate): int => $candidate['confidence'] === 'strong' ? 0 : 1)->values();
+
+        $paginator = new LengthAwarePaginator(
+            $candidates->forPage($page, $perPage)->values(),
+            $candidates->count(),
+            $perPage,
+            $page,
+            ['path' => $request->url(), 'query' => $request->query()],
+        );
+        $customerIds = $paginator->getCollection()
+            ->flatMap(fn (array $candidate) => [
+                $candidate['customer']['id'],
+                $candidate['possible_duplicate']['id'],
+            ])->unique()->all();
+        $records = Customer::query()
+            ->whereIn('id', $customerIds)
+            ->with('loyaltyRewards')
+            ->get()
+            ->keyBy('id');
+        $paginator->setCollection($paginator->getCollection()->map(function (array $candidate) use ($records, $merges, $deduplication): array {
+            $first = $records->get($candidate['customer']['id']);
+            $second = $records->get($candidate['possible_duplicate']['id']);
+            if (! $first || ! $second) {
+                return $candidate;
+            }
+            $preview = $merges->preview($first, $second, $deduplication);
+
+            return [
+                ...$candidate,
+                'merge_conflicts' => $preview['conflicts'],
+                'merge_blockers' => $preview['blockers'],
+            ];
+        }));
+
+        return $paginator;
+    }
+
+    public function dismissDuplicateCandidate(
+        Request $request,
+        Customer $customer,
+        Customer $candidate,
+        CustomerDeduplicationService $deduplication,
+    ) {
+        $this->requireCustomerStaff($request);
+        abort_if($customer->id === $candidate->id, 422, 'Choose two different customer records.');
+        $candidate->loadMissing('user');
+        $reasons = $deduplication->matchReasons($customer, [
+            'first_name' => $candidate->first_name,
+            'middle_name' => $candidate->middle_name,
+            'last_name' => $candidate->last_name,
+            'name' => $candidate->name,
+            'email' => $candidate->email,
+            'phone' => $candidate->phone,
+            'user' => $candidate->user,
+        ]);
+        abort_if($reasons === [], 409, 'These records no longer match the duplicate review criteria.');
+        $lowId = min($customer->id, $candidate->id);
+        $highId = max($customer->id, $candidate->id);
+        DB::table('customer_duplicate_reviews')->updateOrInsert(
+            ['customer_low_id' => $lowId, 'customer_high_id' => $highId],
+            [
+                'reviewed_by' => $request->user()->id,
+                'match_reasons' => json_encode($reasons, JSON_THROW_ON_ERROR),
+                'dismissed_at' => now(),
+                'updated_at' => now(),
+                'created_at' => now(),
+            ],
+        );
+        AuditLogger::record(
+            'account',
+            'customer_duplicate_dismissed',
+            "Marked customer #{$customer->id} and customer #{$candidate->id} as distinct records",
+            $customer,
+            ['other_customer_id' => $candidate->id, 'match_reasons' => $reasons],
+        );
+
+        return response()->noContent();
+    }
+
+    public function reopenDuplicateCandidate(Request $request, Customer $customer, Customer $candidate)
+    {
+        $this->requireCustomerStaff($request);
+        $lowId = min($customer->id, $candidate->id);
+        $highId = max($customer->id, $candidate->id);
+        DB::table('customer_duplicate_reviews')
+            ->where('customer_low_id', $lowId)
+            ->where('customer_high_id', $highId)
+            ->delete();
+
+        return response()->noContent();
+    }
+
+    public function mergeCustomers(
+        Request $request,
+        CustomerMergeService $merges,
+        CustomerDeduplicationService $deduplication,
+    ) {
+        $this->requireCustomerStaff($request);
+        $data = $request->validate([
+            'canonical_customer_id' => ['required', 'integer', 'exists:customers,id'],
+            'duplicate_customer_id' => ['required', 'integer', 'exists:customers,id', 'different:canonical_customer_id'],
+            'field_choices' => ['nullable', 'array'],
+            'field_choices.*' => ['required', Rule::in(['canonical', 'duplicate'])],
+        ]);
+
+        $merge = $merges->merge(
+            (int) $data['canonical_customer_id'],
+            (int) $data['duplicate_customer_id'],
+            $data['field_choices'] ?? [],
+            $request->user(),
+            $deduplication,
+        );
+
+        return response()->json($merge, 201);
+    }
+
+    public function mergeHistory(Request $request)
+    {
+        $this->requireCustomerStaff($request);
+
+        return CustomerMerge::query()
+            ->with(['canonicalCustomer:id,name,archived_at', 'duplicateCustomer:id,name,archived_at', 'performer:id,name'])
+            ->latest()
+            ->paginate(min(50, max(1, (int) $request->input('per_page', 20))));
+    }
+
+    public function undoMerge(Request $request, CustomerMerge $customerMerge, CustomerMergeService $merges)
+    {
+        $this->requireCustomerStaff($request);
+
+        return response()->json($merges->undo($customerMerge, $request->user()));
+    }
+
+    private function applySearch(Builder $query, string $search): Builder
+    {
+        $terms = preg_split('/\s+/u', trim($search), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($terms as $term) {
+            $pattern = "%{$term}%";
+            $query->where(function (Builder $matches) use ($pattern): void {
+                $matches->where('name', 'like', $pattern)
+                    ->orWhere('first_name', 'like', $pattern)
+                    ->orWhere('middle_name', 'like', $pattern)
+                    ->orWhere('last_name', 'like', $pattern)
+                    ->orWhere('email', 'like', $pattern)
+                    ->orWhere('phone', 'like', $pattern)
+                    ->orWhereHas('user', fn (Builder $user) => $user
+                        ->where('name', 'like', $pattern)
+                        ->orWhere('first_name', 'like', $pattern)
+                        ->orWhere('middle_name', 'like', $pattern)
+                        ->orWhere('last_name', 'like', $pattern)
+                        ->orWhere('username', 'like', $pattern)
+                        ->orWhere('email', 'like', $pattern)
+                        ->orWhere('phone', 'like', $pattern));
+            });
+        }
+
+        return $query;
+    }
+
+    public function summary(Request $request)
+    {
+        $this->requireCustomerStaff($request);
         $customers = Customer::query()
             ->whereNull('archived_at')
+            ->whereNull('merged_into_customer_id')
             ->withCount(['bookings' => fn ($query) => $query->whereNotIn('status', ['cancelled', 'rejected'])])
             ->get(['id', 'name']);
-        $balances = Customer::whereNull('archived_at')->with(['bookings' => fn ($query) => $query
+        $balances = Customer::whereNull('archived_at')->whereNull('merged_into_customer_id')->with(['bookings' => fn ($query) => $query
             ->whereNotIn('status', ['cancelled', 'rejected'])
             ->with('payments')])
             ->get();
@@ -174,7 +395,7 @@ class CustomerController extends Controller
         $totalReceivable = $balances->sum(fn (Customer $customer) => $customer->bookings->sum(fn ($booking) => $booking->balance));
 
         return [
-            'total_customers' => Customer::whereNull('archived_at')->count(),
+            'total_customers' => Customer::whereNull('archived_at')->whereNull('merged_into_customer_id')->count(),
             'top_customer' => $topCustomer ? [
                 'id' => $topCustomer->id,
                 'name' => $topCustomer->name,
@@ -184,21 +405,111 @@ class CustomerController extends Controller
         ];
     }
 
-    public function store(Request $request)
+    public function store(Request $request, CustomerDeduplicationService $deduplication)
     {
-        $data = $request->validate($this->rules());
+        $this->requireCustomerStaff($request);
+        $rules = $this->rules();
+        $rules['source_system'] = ['prohibited_unless:creation_source,import', 'required_if:creation_source,import', 'string', 'max:64'];
+        $rules['source_identifier'] = ['prohibited_unless:creation_source,import', 'required_if:creation_source,import', 'string', 'max:191'];
+        $data = $request->validate($rules);
+        $creationSource = $data['creation_source'] ?? 'staff';
+        $allowDuplicate = (bool) ($data['allow_duplicate'] ?? false);
+        $sourceSystem = $data['source_system'] ?? null;
+        $sourceIdentifier = $data['source_identifier'] ?? null;
+        unset($data['allow_duplicate']);
+        $existingImport = $creationSource === 'import'
+            ? Customer::query()
+                ->where('source_system', $sourceSystem)
+                ->where('source_identifier', $sourceIdentifier)
+                ->first()
+            : null;
+        abort_if($existingImport?->merged_into_customer_id, 409, 'This import identity belongs to a merged customer record.');
+        $possibleDuplicates = $deduplication->findForInput(
+            $this->duplicateSearchInput($data),
+            $existingImport?->id,
+        );
+        if ($possibleDuplicates->isNotEmpty() && ! $allowDuplicate) {
+            return response()->json([
+                'message' => 'Similar customer records already exist. Review them before continuing.',
+                'data' => $possibleDuplicates,
+                'total' => $possibleDuplicates->count(),
+            ], 409);
+        }
         $data['name'] = $this->compositeName($data);
         $attachments = $data['attachments'] ?? [];
         unset($data['attachments']);
-        $customer = Customer::create($data);
+        $data['creation_source'] = $creationSource;
+        $customer = $existingImport ?? new Customer();
+        $customer->fill($data);
+        $customer->save();
         $this->syncLinkedUser($customer);
         $this->storeAttachments($customer, $attachments);
+        if ($possibleDuplicates->isNotEmpty()) {
+            AuditLogger::record(
+                'account',
+                'customer_duplicate_creation_confirmed',
+                "Created customer #{$customer->id} after reviewing possible duplicates",
+                $customer,
+                ['possible_duplicate_ids' => $possibleDuplicates->pluck('id')->all()],
+            );
+        }
 
-        return response()->json($customer->load('attachments'), 201);
+        return response()->json($customer->load('attachments'), $existingImport ? 200 : 201);
     }
 
-    public function show(Customer $customer, CustomerLoyaltyService $loyalty)
+    private function duplicateSearchInput(array $data): array
     {
+        $first = trim((string) ($data['first_name'] ?? ''));
+        $middle = trim((string) ($data['middle_name'] ?? ''));
+        $last = trim((string) ($data['last_name'] ?? ''));
+        if (($first === '' || $last === '') && filled($data['name'] ?? null)) {
+            $parts = preg_split('/\s+/u', trim((string) $data['name']), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            if ($parts !== []) {
+                if ($first === '') {
+                    $first = array_shift($parts);
+                } elseif (($parts[0] ?? null) === $first) {
+                    array_shift($parts);
+                }
+                if ($last === '') {
+                    $last = array_pop($parts);
+                } elseif (end($parts) === $last) {
+                    array_pop($parts);
+                }
+                $middle = $middle ?: implode(' ', $parts);
+            }
+        }
+
+        return [
+            'first_name' => $first,
+            'middle_name' => $middle,
+            'last_name' => $last,
+            'email' => $data['email'] ?? null,
+            'phone' => $data['phone'] ?? null,
+        ];
+    }
+
+    private function isCustomerStaff(Request $request): bool
+    {
+        return in_array($request->user()?->role, ['owner', 'co_owner', 'it_management', 'staff'], true);
+    }
+
+    private function requireCustomerStaff(Request $request): void
+    {
+        abort_unless($this->isCustomerStaff($request), 403, 'Only staff can manage customer records.');
+    }
+
+    private function authorizeCustomerAccess(Request $request, Customer $customer): void
+    {
+        if ($this->isCustomerStaff($request)) {
+            return;
+        }
+        abort_unless((int) $request->user()?->customer?->id === (int) $customer->id, 403, 'You cannot access another customer record.');
+    }
+
+    public function show(Request $request, Customer $customer, CustomerLoyaltyService $loyalty)
+    {
+        $this->requireCustomerStaff($request);
+        abort_if($customer->merged_into_customer_id, 410, 'This customer record has been merged.');
         $customer->load([
             'user:id,name,first_name,last_name,email,email_verified_at,last_login_ip',
             'user.socialAccounts:id,user_id,provider,provider_user_id,provider_email,provider_profile_url',
@@ -211,9 +522,30 @@ class CustomerController extends Controller
         return $customer->setAttribute('loyalty', $loyalty->summary($customer));
     }
 
-    public function update(Request $request, Customer $customer)
+    public function update(
+        Request $request,
+        Customer $customer,
+        CustomerDeduplicationService $deduplication,
+    )
     {
+        $this->authorizeCustomerAccess($request, $customer);
+        abort_if($customer->merged_into_customer_id, 410, 'This customer record has been merged and cannot be edited.');
         $data = $request->validate($this->rules());
+        $allowDuplicate = (bool) ($data['allow_duplicate'] ?? false);
+        unset($data['creation_source'], $data['allow_duplicate']);
+        if ($this->isCustomerStaff($request)) {
+            $possibleDuplicates = $deduplication->findForInput(
+                $this->duplicateSearchInput($data),
+                $customer->id,
+            );
+            if ($possibleDuplicates->isNotEmpty() && ! $allowDuplicate) {
+                return response()->json([
+                    'message' => 'Similar customer records already exist. Review them before continuing.',
+                    'data' => $possibleDuplicates,
+                    'total' => $possibleDuplicates->count(),
+                ], 409);
+            }
+        }
         $data['name'] = $this->compositeName($data, $customer);
         foreach (['first_name', 'middle_name', 'last_name'] as $part) {
             if (! array_key_exists($part, $data)) {
@@ -225,19 +557,32 @@ class CustomerController extends Controller
         $customer->update($data);
         $this->syncLinkedUser($customer->fresh());
         $this->storeAttachments($customer, $attachments);
+        if (($possibleDuplicates ?? collect())->isNotEmpty()) {
+            AuditLogger::record(
+                'account',
+                'customer_duplicate_update_confirmed',
+                "Updated customer #{$customer->id} after reviewing possible duplicates",
+                $customer,
+                ['possible_duplicate_ids' => $possibleDuplicates->pluck('id')->all()],
+            );
+        }
 
         return $customer->fresh('attachments');
     }
 
-    public function destroy(Customer $customer)
+    public function destroy(Request $request, Customer $customer)
     {
+        $this->requireCustomerStaff($request);
+        abort_if($customer->merged_into_customer_id, 410, 'This customer record has already been merged.');
         $customer->update(['archived_at' => now()]);
 
         return response()->noContent();
     }
 
-    public function restore(Customer $customer)
+    public function restore(Request $request, Customer $customer)
     {
+        $this->requireCustomerStaff($request);
+        abort_if($customer->merged_into_customer_id, 410, 'A merged customer record cannot be restored directly.');
         $customer->update(['archived_at' => null]);
 
         return response()->json($customer->fresh());
@@ -288,8 +633,9 @@ class CustomerController extends Controller
         });
     }
 
-    public function destroyAttachment(Customer $customer, \App\Models\CustomerAttachment $attachment)
+    public function destroyAttachment(Request $request, Customer $customer, \App\Models\CustomerAttachment $attachment)
     {
+        $this->authorizeCustomerAccess($request, $customer);
         abort_unless($attachment->customer_id === $customer->id, 404);
         \Illuminate\Support\Facades\Storage::disk('public')->delete($attachment->path);
         $attachment->delete();
@@ -299,7 +645,27 @@ class CustomerController extends Controller
 
     private function rules(): array
     {
-        return ['name' => ['nullable', 'string', 'max:150'], 'first_name' => ['nullable', 'string', 'max:100'], 'middle_name' => ['nullable', 'string', 'max:100'], 'last_name' => ['nullable', 'string', 'max:100'], 'email' => ['nullable', 'email'], 'phone' => ['nullable', 'string', 'max:40'], 'address' => ['nullable', 'string'], 'date_of_birth' => ['nullable', 'date'], 'license_number' => ['nullable', 'string'], 'license_expiry' => ['nullable', 'date'], 'identification_information' => ['nullable', 'string'], 'notes' => ['nullable', 'string'], 'referral_source' => ['nullable', 'in:facebook,tiktok,google_search,word_of_mouth'], 'social_profile_url' => ['nullable', 'url', 'max:2048'], 'attachments' => ['nullable', 'array'], 'attachments.*.category' => ['required', 'in:license,ltms,proof_of_billing,secondary_id,selfie_license'], 'attachments.*.file' => ['required', 'image', 'max:20480']];
+        return [
+            'name' => ['nullable', 'string', 'max:150'],
+            'first_name' => ['nullable', 'string', 'max:100'],
+            'middle_name' => ['nullable', 'string', 'max:100'],
+            'last_name' => ['nullable', 'string', 'max:100'],
+            'email' => ['nullable', 'email'],
+            'phone' => ['nullable', 'string', 'max:40'],
+            'address' => ['nullable', 'string'],
+            'date_of_birth' => ['nullable', 'date'],
+            'license_number' => ['nullable', 'string'],
+            'license_expiry' => ['nullable', 'date'],
+            'identification_information' => ['nullable', 'string'],
+            'notes' => ['nullable', 'string'],
+            'referral_source' => ['nullable', 'in:facebook,tiktok,google_search,word_of_mouth'],
+            'social_profile_url' => ['nullable', 'url', 'max:2048'],
+            'creation_source' => ['sometimes', 'in:staff,booking,registration,oauth,partner,import'],
+            'allow_duplicate' => ['sometimes', 'boolean'],
+            'attachments' => ['nullable', 'array'],
+            'attachments.*.category' => ['required', 'in:license,ltms,proof_of_billing,secondary_id,selfie_license'],
+            'attachments.*.file' => ['required', 'image', 'max:20480'],
+        ];
     }
 
     private function compositeName(array $data, ?Customer $customer = null): string
