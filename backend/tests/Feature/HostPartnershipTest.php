@@ -251,6 +251,43 @@ class HostPartnershipTest extends TestCase
         $this->assertTrue($host->hasVerifiedEmail());
     }
 
+    public function test_host_provisioning_refuses_an_email_from_a_merged_customer_profile(): void
+    {
+        $admin = User::factory()->create(['role' => 'owner', 'status' => 'active']);
+        $partner = Partner::create([
+            'name' => 'Northwind Fleet',
+            'email' => 'merged-host@example.com',
+            'contact_number' => '09170000000',
+            'address' => 'Manila',
+            'commission_based_on' => 'base_rent_only',
+            'commission_type' => 'percentage',
+            'commission_value' => 20,
+        ]);
+        $canonical = Customer::create(['name' => 'Northwind Fleet', 'email' => 'canonical@example.com']);
+        $mergedProfile = Customer::create([
+            'name' => 'Northwind Fleet',
+            'email' => 'merged-host@example.com',
+            'archived_at' => now(),
+            'merged_into_customer_id' => $canonical->id,
+            'merged_at' => now(),
+        ]);
+
+        $this->actingAs($admin)
+            ->postJson("/api/partners/{$partner->id}/provision", [
+                'email' => 'merged-host@example.com',
+                'name' => 'Northwind Fleet Host',
+            ])
+            ->assertStatus(409);
+
+        $this->assertDatabaseMissing('users', ['email' => 'merged-host@example.com']);
+        $this->assertDatabaseHas('partners', ['id' => $partner->id, 'user_id' => null]);
+        $this->assertDatabaseHas('customers', [
+            'id' => $mergedProfile->id,
+            'user_id' => null,
+            'merged_into_customer_id' => $canonical->id,
+        ]);
+    }
+
     public function test_host_dashboard_requires_active_linked_access(): void
     {
         $host = User::factory()->create(['role' => 'host', 'status' => 'active']);
