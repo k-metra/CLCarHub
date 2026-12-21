@@ -1,5 +1,21 @@
 import axios from 'axios'
 
+export class ApiRequestError extends Error {
+  public readonly status?: number
+  public readonly responseData?: unknown
+
+  constructor(
+    message: string,
+    status?: number,
+    responseData?: unknown,
+  ) {
+    super(message)
+    this.name = 'ApiRequestError'
+    this.status = status
+    this.responseData = responseData
+  }
+}
+
 const api = axios.create({
   baseURL: import.meta.env.DEV ? 'http://localhost:8000/api' : (import.meta.env.VITE_API_URL ?? 'http://localhost:8000/api'),
   headers: {
@@ -34,7 +50,7 @@ api.interceptors.response.use(
         ?? validationMessage
         ?? error.message
         ?? 'Request failed'
-    return Promise.reject(new Error(message))
+    return Promise.reject(new ApiRequestError(message, error.response?.status, error.response?.data))
   },
 )
 
