@@ -112,6 +112,14 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::delete('/customers/{customer}/ip-block', [CustomerController::class, 'unblockIp']);
         Route::post('/customers/{customer}/purge-bookings', [CustomerController::class, 'purgeBookings']);
     });
+    Route::get('/customers/search', [CustomerController::class, 'search']);
+    Route::post('/customers/possible-duplicates', [CustomerController::class, 'possibleDuplicates']);
+    Route::get('/customers/duplicate-candidates', [CustomerController::class, 'duplicateCandidates']);
+    Route::post('/customers/duplicate-candidates/{customer}/{candidate}/dismiss', [CustomerController::class, 'dismissDuplicateCandidate']);
+    Route::delete('/customers/duplicate-candidates/{customer}/{candidate}/dismiss', [CustomerController::class, 'reopenDuplicateCandidate']);
+    Route::get('/customers/merges', [CustomerController::class, 'mergeHistory']);
+    Route::post('/customers/merges', [CustomerController::class, 'mergeCustomers']);
+    Route::post('/customers/merges/{customerMerge}/undo', [CustomerController::class, 'undoMerge']);
     Route::get('/customers/summary', [CustomerController::class, 'summary']);
     Route::apiResource('customers', CustomerController::class);
     Route::post('/customers/{customer}/restore', [CustomerController::class, 'restore']);
