@@ -11,6 +11,7 @@ use Illuminate\Validation\Rule;
 use App\Support\AuditLogger;
 use App\Models\HostActivationToken;
 use App\Models\Customer;
+use App\Services\CustomerDeduplicationService;
 
 class AuthController extends Controller
 {
@@ -43,7 +44,7 @@ class AuthController extends Controller
         return ['message' => 'Host account activated. You can now sign in.'];
     }
 
-    public function register(Request $request)
+    public function register(Request $request, CustomerDeduplicationService $deduplication)
     {
         $data = $request->validate([
             'username' => ['required', 'string', 'min:3', 'max:50', 'alpha_dash', 'unique:users,username'],
@@ -52,7 +53,7 @@ class AuthController extends Controller
             'phone' => ['nullable', 'string', 'max:40'],
         ]);
 
-        $user = DB::transaction(function () use ($data) {
+        $user = DB::transaction(function () use ($data, $deduplication) {
             $email = strtolower(trim($data['email']));
             abort_if(User::whereRaw('lower(email) = ?', [$email])->exists(), 422, 'An account already exists for this email. Please sign in instead.');
 
@@ -66,6 +67,7 @@ class AuthController extends Controller
             ]);
             $profile = Customer::query()
                 ->whereNull('user_id')
+                ->whereNull('merged_into_customer_id')
                 ->whereRaw('lower(email) = ?', [$email])
                 ->lockForUpdate()
                 ->first();
@@ -74,9 +76,21 @@ class AuthController extends Controller
                     'user_id' => $user->id,
                     'archived_at' => null,
                     'onboarding_completed_at' => null,
+                    'account_linked_at' => now(),
                 ]);
             } else {
-                $user->customer()->create(['name' => $data['username'], 'email' => $email, 'phone' => $data['phone'] ?? null]);
+                abort_if(
+                    $deduplication->hasMergedRecordForEmail($email),
+                    409,
+                    'This email belongs to a merged customer profile. Contact staff to reconcile the account before registering.',
+                );
+                $user->customer()->create([
+                    'name' => $data['username'],
+                    'email' => $email,
+                    'phone' => $data['phone'] ?? null,
+                    'creation_source' => 'registration',
+                    'account_linked_at' => now(),
+                ]);
             }
 
             return $user;
