@@ -56,4 +56,31 @@ class CustomerAccountClaimTest extends TestCase
         $this->assertDatabaseHas('customers', ['id' => $profile->id, 'user_id' => null]);
         $this->assertDatabaseCount('customers', 2);
     }
+
+    public function test_registration_refuses_an_email_owned_by_a_merged_profile(): void
+    {
+        Notification::fake();
+        $canonical = Customer::create([
+            'name' => 'Jane Doe',
+            'email' => 'canonical@example.com',
+        ]);
+        Customer::create([
+            'name' => 'Jane Doe',
+            'email' => 'merged@example.com',
+            'archived_at' => now(),
+            'merged_into_customer_id' => $canonical->id,
+            'merged_at' => now(),
+        ]);
+
+        $this->postJson('/api/auth/register', [
+            'username' => 'merged-email-customer',
+            'email' => 'merged@example.com',
+            'password' => 'password123',
+            'password_confirmation' => 'password123',
+        ])->assertStatus(409)
+            ->assertJsonPath('message', 'This email belongs to a merged customer profile. Contact staff to reconcile the account before registering.');
+
+        $this->assertDatabaseMissing('users', ['email' => 'merged@example.com']);
+        $this->assertDatabaseCount('customers', 2);
+    }
 }
