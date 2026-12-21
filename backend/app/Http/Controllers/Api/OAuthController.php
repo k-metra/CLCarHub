@@ -7,6 +7,7 @@ use App\Models\SocialAccount;
 use App\Models\User;
 use App\Models\Customer;
 use App\Support\AuditLogger;
+use App\Services\CustomerDeduplicationService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -62,7 +63,7 @@ class OAuthController extends Controller
         return ['url' => $driver->stateless()->with(['state' => $state])->redirect()->getTargetUrl()];
     }
 
-    public function callback(Request $request, string $provider): RedirectResponse
+    public function callback(Request $request, string $provider, CustomerDeduplicationService $deduplication): RedirectResponse
     {
         $this->validateProvider($provider);
         $callbackCacheKey = $this->callbackCacheKey($request, $provider);
@@ -150,7 +151,7 @@ class OAuthController extends Controller
                 : true;
             abort_unless($emailVerified, 422, 'Verify your email address with '.$provider.' before using social login.');
 
-            $user = DB::transaction(function () use ($profile, $provider, $request): User {
+            $user = DB::transaction(function () use ($profile, $provider, $request, $deduplication): User {
                 $email = strtolower(trim((string) $profile->getEmail()));
                 $user = User::whereRaw('lower(email) = ?', [$email])->first();
                 if ($user && $user->role !== 'customer') {
@@ -161,10 +162,16 @@ class OAuthController extends Controller
                 }
                 $unclaimedProfile = Customer::query()
                     ->whereNull('user_id')
+                    ->whereNull('merged_into_customer_id')
                     ->whereRaw('lower(email) = ?', [$email])
                     ->lockForUpdate()
                     ->first();
                 if (! $user) {
+                    abort_if(
+                        ! $unclaimedProfile && $deduplication->hasMergedRecordForEmail($email),
+                        409,
+                        'This email belongs to a merged customer profile. Contact staff to reconcile the account before signing in.',
+                    );
                     $username = $this->uniqueUsername($profile->getNickname() ?: $profile->getName() ?: Str::before($profile->getEmail(), '@'));
                     $user = User::create([
                         'name' => $profile->getName() ?: $username,
@@ -180,18 +187,28 @@ class OAuthController extends Controller
                             'user_id' => $user->id,
                             'archived_at' => null,
                             'onboarding_completed_at' => null,
+                            'account_linked_at' => now(),
                         ]);
                     } else {
                         $user->customer()->create([
                             'name' => $user->name,
                             'email' => $user->email,
+                            'creation_source' => 'oauth',
+                            'account_linked_at' => now(),
                         ]);
                     }
                 }
                 if ($user->role === 'customer' && ! $user->customer()->exists()) {
+                    abort_if(
+                        $deduplication->hasMergedRecordForEmail($email),
+                        409,
+                        'This email belongs to a merged customer profile. Contact staff to reconcile the account before signing in.',
+                    );
                     $user->customer()->create([
                         'name' => $user->name,
                         'email' => $user->email,
+                        'creation_source' => 'oauth',
+                        'account_linked_at' => now(),
                     ]);
                 }
 
@@ -308,7 +325,13 @@ class OAuthController extends Controller
             $social = SocialAccount::where('provider', $pending['provider'])->where('provider_user_id', $pending['provider_user_id'])->first();
             if ($social) return $social->user;
             $user = User::create(['name' => $pending['provider_name'], 'username' => $this->uniqueUsername($pending['provider_name']), 'email' => null, 'password' => Str::random(40), 'role' => 'customer', 'status' => 'active', 'email_verified_at' => now(), 'phone' => $pending['phone']]);
-            $user->customer()->create(['name' => $pending['provider_name'], 'phone' => $pending['phone'], 'phone_verified_at' => now()]);
+            $user->customer()->create([
+                'name' => $pending['provider_name'],
+                'phone' => $pending['phone'],
+                'phone_verified_at' => now(),
+                'creation_source' => 'oauth',
+                'account_linked_at' => now(),
+            ]);
             SocialAccount::create([
                 'user_id' => $user->id,
                 'provider' => $pending['provider'],
