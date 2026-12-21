@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Partner;
+use App\Models\Customer;
 use App\Models\Fund;
 use App\Models\FundTransaction;
 use Illuminate\Http\Request;
@@ -18,6 +19,8 @@ use App\Models\PartnerEarning;
 use App\Services\PartnerAssignmentSmsService;
 use App\Services\PartnerPayoutSmsService;
 use App\Models\PartnerPayoutMethod;
+use App\Services\CustomerDeduplicationService;
+use App\Support\AuditLogger;
 
 class PartnerController extends Controller
 {
@@ -26,22 +29,55 @@ class PartnerController extends Controller
         return Partner::with(['user:id,name,email,role,status,email_verified_at,last_login_at'])->withCount('vehicles')->latest()->paginate(50);
     }
 
-    public function store(Request $request)
+    public function store(Request $request, CustomerDeduplicationService $deduplication)
     {
-        $data = $request->validate($this->rules());
+        $rules = $this->rules();
+        $rules['allow_customer_duplicate'] = ['sometimes', 'boolean'];
+        $data = $request->validate($rules);
+        $allowDuplicate = (bool) ($data['allow_customer_duplicate'] ?? false);
+        unset($data['allow_customer_duplicate']);
         $data['contact_number'] = app(PartnerAssignmentSmsService::class)->normalizePhone($data['contact_number']) ?? $data['contact_number'];
         $data['name'] = $this->compositeName($data);
-
-        $partner = Partner::create($data);
-        \App\Models\Customer::create([
-            'name' => $partner->name,
-            'first_name' => $partner->first_name,
-            'middle_name' => $partner->middle_name,
-            'last_name' => $partner->last_name,
-            'email' => $partner->email,
-            'phone' => $partner->contact_number,
-            'address' => $partner->address,
+        $possibleDuplicates = $deduplication->findForInput([
+            'first_name' => $data['first_name'] ?? null,
+            'middle_name' => $data['middle_name'] ?? null,
+            'last_name' => $data['last_name'] ?? null,
+            'name' => $data['name'],
+            'email' => $data['email'],
+            'phone' => $data['contact_number'],
         ]);
+        if ($possibleDuplicates->isNotEmpty() && ! $allowDuplicate) {
+            return response()->json([
+                'message' => 'Similar customer records already exist. Review them before continuing.',
+                'data' => $possibleDuplicates,
+                'total' => $possibleDuplicates->count(),
+            ], 409);
+        }
+
+        $partner = DB::transaction(function () use ($data, $possibleDuplicates): Partner {
+            $partner = Partner::create($data);
+            $customer = \App\Models\Customer::create([
+                'name' => $partner->name,
+                'first_name' => $partner->first_name,
+                'middle_name' => $partner->middle_name,
+                'last_name' => $partner->last_name,
+                'email' => $partner->email,
+                'phone' => $partner->contact_number,
+                'address' => $partner->address,
+                'creation_source' => 'partner',
+            ]);
+            if ($possibleDuplicates->isNotEmpty()) {
+                AuditLogger::record(
+                    'account',
+                    'partner_customer_duplicate_creation_confirmed',
+                    "Created partner customer profile #{$customer->id} after reviewing possible duplicates",
+                    $customer,
+                    ['possible_duplicate_ids' => $possibleDuplicates->pluck('id')->all()],
+                );
+            }
+
+            return $partner;
+        });
 
         return response()->json($partner, 201);
     }
@@ -106,7 +142,7 @@ class PartnerController extends Controller
         return response()->noContent();
     }
 
-    public function provision(Request $request, Partner $partner)
+    public function provision(Request $request, Partner $partner, CustomerDeduplicationService $deduplication)
     {
         abort_if($partner->user_id, 422, 'This partner already has a linked user account.');
         $data = $request->validate([
@@ -115,7 +151,7 @@ class PartnerController extends Controller
             'name' => ['required_without:user_id', 'string', 'max:255'],
         ]);
 
-        [$user, $activationToken] = DB::transaction(function () use ($data, $partner) {
+        [$user, $activationToken] = DB::transaction(function () use ($data, $partner, $deduplication) {
             $user = isset($data['user_id'])
                 ? User::findOrFail($data['user_id'])
                 : User::where('email', $data['email'])->first();
@@ -146,10 +182,19 @@ class PartnerController extends Controller
                 'host_access_granted_at' => null,
                 'host_access_revoked_at' => null,
             ]);
-            $customer = \App\Models\Customer::whereNull('user_id')->where('email', $partner->email)->first();
+            $customer = Customer::query()
+                ->whereNull('user_id')
+                ->whereNull('merged_into_customer_id')
+                ->whereRaw('LOWER(TRIM(email)) = ?', [strtolower(trim($partner->email))])
+                ->first();
             if ($customer) {
-                $customer->update(['user_id' => $user->id]);
+                $customer->update(['user_id' => $user->id, 'account_linked_at' => now()]);
             } else {
+                abort_if(
+                    $deduplication->hasMergedRecordForEmail($partner->email),
+                    409,
+                    'This email belongs to a merged customer profile. Reconcile the customer record before provisioning host access.',
+                );
                 $user->customer()->create([
                     'name' => $partner->name,
                     'first_name' => $partner->first_name,
@@ -158,6 +203,8 @@ class PartnerController extends Controller
                     'email' => $partner->email,
                     'phone' => $partner->contact_number,
                     'address' => $partner->address,
+                    'creation_source' => 'partner',
+                    'account_linked_at' => now(),
                 ]);
             }
 
