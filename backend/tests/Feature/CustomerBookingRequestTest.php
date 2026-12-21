@@ -7,6 +7,7 @@ use App\Models\Contract;
 use App\Models\Customer;
 use App\Models\FleetSetting;
 use App\Models\IpBlock;
+use App\Models\Partner;
 use App\Models\User;
 use App\Models\Vehicle;
 use App\Models\SocialAccount;
@@ -93,6 +94,321 @@ class CustomerBookingRequestTest extends TestCase
         $this->getJson('/api/customers?include_archived=1')->assertOk()->assertJsonCount(1, 'data');
         $this->postJson("/api/customers/{$customer->id}/restore")->assertOk();
         $this->getJson('/api/customers')->assertOk()->assertJsonCount(1, 'data');
+    }
+
+    public function test_customer_search_matches_linked_account_name_and_can_include_archived_profiles(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        $user = User::factory()->create([
+            'role' => 'customer',
+            'name' => 'K. C. Castillo',
+            'first_name' => 'Kathleen',
+            'middle_name' => 'Czarino',
+            'last_name' => 'Castillo',
+        ]);
+        $customer = $user->customer()->create([
+            'name' => 'Old signup username',
+            'email' => 'kathleen@example.com',
+            'archived_at' => now(),
+        ]);
+
+        $this->getJson('/api/customers/search?search=Kathleen%20Czarino%20Castillo&per_page=1')
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
+
+        $response = $this->getJson('/api/customers/search?search=Kathleen%20Czarino%20Castillo&per_page=1&include_archived=1')
+            ->assertOk()
+            ->assertJsonPath('data.0.id', $customer->id)
+            ->assertJsonPath('data.0.user.id', $user->id);
+        $this->assertNotNull($response->json('data.0.archived_at'));
+    }
+
+    public function test_quick_add_duplicate_check_finds_normalized_contacts_similar_names_and_archived_records(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        $archivedContact = Customer::create([
+            'name' => 'Legacy customer',
+            'email' => 'LEGACY@example.com',
+            'phone' => '+63 (917) 123-4567',
+            'archived_at' => now(),
+        ]);
+        Customer::create([
+            'name' => 'Kathleen Czarino Castillo',
+            'first_name' => 'Kathleen',
+            'middle_name' => 'Czarino',
+            'last_name' => 'Castillo',
+            'email' => 'different@example.com',
+            'phone' => '09181234567',
+        ]);
+        $similarFirstName = Customer::create([
+            'name' => 'Kaxhleen Czarino Castillo',
+            'first_name' => 'Kaxhleen',
+            'middle_name' => 'Czarino',
+            'last_name' => 'Castillo',
+        ]);
+        $missingMiddleName = Customer::create([
+            'name' => 'Kathleen Castillo',
+            'first_name' => 'Kathleen',
+            'last_name' => 'Castillo',
+        ]);
+
+        $response = $this->postJson('/api/customers/possible-duplicates', [
+            'first_name' => 'Kathleen',
+            'middle_name' => 'Czarino',
+            'last_name' => 'Castilo',
+            'email' => 'legacy@example.com',
+            'phone' => '0917 123 4567',
+        ])
+            ->assertOk()
+            ->assertJsonCount(4, 'data')
+            ->assertJsonPath('data.0.id', $archivedContact->id)
+            ->assertJsonPath('data.0.match_reasons.0', 'Email address matches')
+            ->assertJsonPath('data.0.match_reasons.1', 'Phone number matches')
+            ->assertJsonPath('data.1.match_reasons.0', 'Full name is very similar');
+        $this->assertNotNull($response->json('data.0.archived_at'));
+        $this->assertContains($similarFirstName->id, array_column($response->json('data'), 'id'));
+        $this->assertContains($missingMiddleName->id, array_column($response->json('data'), 'id'));
+    }
+
+    public function test_staff_customer_creation_requires_confirmation_for_possible_duplicates(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        Customer::create([
+            'name' => 'Kathleen Castillo',
+            'first_name' => 'Kathleen',
+            'last_name' => 'Castillo',
+            'email' => 'kathleen@example.com',
+        ]);
+        $newCustomer = [
+            'first_name' => 'Kathleen',
+            'last_name' => 'Castillo',
+            'email' => 'KATHLEEN@example.com',
+        ];
+
+        $this->postJson('/api/customers', $newCustomer)
+            ->assertStatus(409)
+            ->assertJsonPath('total', 1);
+        $this->assertDatabaseCount('customers', 1);
+
+        $this->postJson('/api/customers', [...$newCustomer, 'allow_duplicate' => true])
+            ->assertCreated();
+        $this->assertDatabaseCount('customers', 2);
+        $this->assertDatabaseHas('audit_logs', [
+            'action' => 'customer_duplicate_creation_confirmed',
+        ]);
+    }
+
+    public function test_partner_creation_requires_confirmation_for_possible_customer_duplicates(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        Customer::create([
+            'name' => 'Jane Doe',
+            'first_name' => 'Jane',
+            'last_name' => 'Doe',
+            'email' => 'jane@example.com',
+        ]);
+        $partner = [
+            'first_name' => 'Jane',
+            'last_name' => 'Doe',
+            'email' => 'jane@example.com',
+            'contact_number' => '09171234567',
+            'address' => 'Cabuyao',
+            'commission_based_on' => 'base_rent_only',
+            'commission_type' => 'percentage',
+            'commission_value' => 10,
+        ];
+
+        $this->postJson('/api/partners', $partner)
+            ->assertStatus(409)
+            ->assertJsonPath('total', 1);
+        $this->assertDatabaseCount('partners', 0);
+        $this->assertDatabaseCount('customers', 1);
+
+        $this->postJson('/api/partners', [...$partner, 'allow_customer_duplicate' => true])
+            ->assertCreated();
+        $this->assertDatabaseCount('partners', 1);
+        $this->assertDatabaseCount('customers', 2);
+        $this->assertDatabaseHas('customers', ['email' => 'jane@example.com', 'creation_source' => 'partner']);
+    }
+
+    public function test_import_customer_source_identity_is_idempotent(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        $identity = [
+            'creation_source' => 'import',
+            'source_system' => 'legacy-crm',
+            'source_identifier' => 'customer-123',
+        ];
+
+        $created = $this->postJson('/api/customers', [
+            ...$identity,
+            'name' => 'Jane Doe',
+            'email' => 'jane@example.com',
+        ])->assertCreated();
+        $customerId = $created->json('id');
+
+        $updated = $this->postJson('/api/customers', [
+            ...$identity,
+            'name' => 'Jane D. Doe',
+            'email' => 'jane@example.com',
+        ])->assertOk();
+
+        $this->assertSame($customerId, $updated->json('id'));
+        $this->assertDatabaseCount('customers', 1);
+        $this->assertDatabaseHas('customers', [
+            'id' => $customerId,
+            'source_system' => 'legacy-crm',
+            'source_identifier' => 'customer-123',
+            'name' => 'Jane D. Doe',
+        ]);
+    }
+
+    public function test_customer_merge_moves_booking_and_safe_undo_restores_both_records(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'staff']));
+        $canonical = Customer::create([
+            'name' => 'Jane Doe',
+            'first_name' => 'Jane',
+            'last_name' => 'Doe',
+            'email' => 'jane@example.com',
+        ]);
+        $duplicate = Customer::create([
+            'name' => 'Jane Doe',
+            'first_name' => 'Jane',
+            'last_name' => 'Doe',
+            'email' => 'jane.doe@example.com',
+        ]);
+        $vehicle = Vehicle::create([
+            'brand' => 'Toyota',
+            'model' => 'Vios',
+            'type' => 'sedan',
+            'plate_number' => 'MRG-123',
+            'daily_rate' => 2000,
+            'status' => 'available',
+        ]);
+        $booking = Booking::create([
+            'reference' => 'CLCH-2030-007001',
+            'customer_id' => $duplicate->id,
+            'vehicle_id' => $vehicle->id,
+            'pickup_at' => '2030-02-10 10:00',
+            'return_at' => '2030-02-11 10:00',
+            'status' => Booking::PENDING,
+            'payment_status' => 'unpaid',
+            'rental_amount' => 2000,
+            'total_amount' => 2000,
+        ]);
+
+        $merge = $this->postJson('/api/customers/merges', [
+            'canonical_customer_id' => $canonical->id,
+            'duplicate_customer_id' => $duplicate->id,
+            'field_choices' => ['email' => 'canonical'],
+        ])->assertCreated();
+
+        $mergeId = $merge->json('id');
+        $this->assertDatabaseHas('bookings', ['id' => $booking->id, 'customer_id' => $canonical->id]);
+        $this->assertDatabaseHas('customers', [
+            'id' => $duplicate->id,
+            'merged_into_customer_id' => $canonical->id,
+        ]);
+
+        $this->postJson("/api/customers/merges/{$mergeId}/undo")
+            ->assertOk();
+        $this->assertDatabaseHas('bookings', ['id' => $booking->id, 'customer_id' => $duplicate->id]);
+        $this->assertDatabaseHas('customers', [
+            'id' => $duplicate->id,
+            'merged_into_customer_id' => null,
+            'email' => 'jane.doe@example.com',
+        ]);
+        $this->assertDatabaseHas('customer_merges', ['id' => $mergeId, 'undone_by' => auth()->id()]);
+    }
+
+    public function test_customer_merge_undo_is_blocked_after_canonical_profile_changes(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        $canonical = Customer::create([
+            'name' => 'Jane Doe',
+            'first_name' => 'Jane',
+            'last_name' => 'Doe',
+            'email' => 'jane@example.com',
+        ]);
+        $duplicate = Customer::create([
+            'name' => 'Jane Doe',
+            'first_name' => 'Jane',
+            'last_name' => 'Doe',
+            'email' => 'jane.doe@example.com',
+        ]);
+
+        $merge = $this->postJson('/api/customers/merges', [
+            'canonical_customer_id' => $canonical->id,
+            'duplicate_customer_id' => $duplicate->id,
+            'field_choices' => ['email' => 'canonical'],
+        ])->assertCreated();
+        $mergeId = $merge->json('id');
+        $canonical->update(['phone' => '09171234567']);
+
+        $this->postJson("/api/customers/merges/{$mergeId}/undo")
+            ->assertStatus(409);
+        $this->assertDatabaseHas('customers', [
+            'id' => $canonical->id,
+            'phone' => '09171234567',
+        ]);
+        $this->assertDatabaseHas('customers', [
+            'id' => $duplicate->id,
+            'merged_into_customer_id' => $canonical->id,
+        ]);
+        $this->assertDatabaseHas('customer_merges', ['id' => $mergeId, 'undone_at' => null]);
+    }
+
+    public function test_customer_merge_blocks_records_linked_to_different_login_accounts(): void
+    {
+        Sanctum::actingAs(User::factory()->create(['role' => 'owner']));
+        $firstUser = User::factory()->create(['role' => 'customer']);
+        $secondUser = User::factory()->create(['role' => 'customer']);
+        $first = $firstUser->customer()->create(['name' => 'Jane Doe']);
+        $second = $secondUser->customer()->create(['name' => 'Jane Doe']);
+
+        $this->postJson('/api/customers/merges', [
+            'canonical_customer_id' => $first->id,
+            'duplicate_customer_id' => $second->id,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('merge');
+
+        $this->assertDatabaseHas('customers', ['id' => $first->id, 'user_id' => $firstUser->id]);
+        $this->assertDatabaseHas('customers', ['id' => $second->id, 'user_id' => $secondUser->id]);
+        $this->assertDatabaseCount('customer_merges', 0);
+    }
+
+    public function test_host_booking_profile_lookup_does_not_select_a_merged_customer(): void
+    {
+        $host = User::factory()->create(['role' => 'host', 'status' => 'active']);
+        Partner::create([
+            'name' => 'Host Partner',
+            'email' => 'merged-host@example.com',
+            'contact_number' => '09170000000',
+            'address' => 'Manila',
+            'commission_based_on' => 'base_rent_only',
+            'commission_type' => 'percentage',
+            'commission_value' => 20,
+            'user_id' => $host->id,
+            'host_access_status' => 'active',
+        ]);
+        $canonical = Customer::create(['name' => 'Host Partner', 'email' => 'canonical@example.com']);
+        Customer::create([
+            'name' => 'Host Partner',
+            'email' => 'merged-host@example.com',
+            'archived_at' => now(),
+            'merged_into_customer_id' => $canonical->id,
+            'merged_at' => now(),
+        ]);
+        Sanctum::actingAs($host);
+
+        $this->getJson('/api/customer/booking-requests')
+            ->assertStatus(409);
+        $this->assertDatabaseCount('customers', 2);
+        $this->assertDatabaseHas('customers', [
+            'id' => $canonical->id,
+            'user_id' => null,
+        ]);
     }
 
     public function test_archived_customer_bookings_are_hidden_from_admin_booking_list_by_default(): void
