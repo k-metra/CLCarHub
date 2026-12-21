@@ -14,6 +14,8 @@ class Customer extends Model
     {
         return [
             'archived_at' => 'datetime',
+            'account_linked_at' => 'datetime',
+            'merged_at' => 'datetime',
             'phone_verified_at' => 'datetime',
             'phone_verification_expires_at' => 'datetime',
             'phone_verification_sent_at' => 'datetime',
