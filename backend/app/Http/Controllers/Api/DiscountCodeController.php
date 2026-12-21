@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\DiscountCode;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class DiscountCodeController extends Controller
@@ -62,7 +63,7 @@ class DiscountCodeController extends Controller
             'status' => ['required', 'in:draft,scheduled,active,paused,expired,exhausted'],
             'limit_per_customer' => ['required', 'integer', 'min:1'],
             'customer_ids' => ['nullable', 'array'],
-            'customer_ids.*' => ['integer', 'exists:customers,id'],
+            'customer_ids.*' => ['integer', Rule::exists('customers', 'id')->whereNull('merged_into_customer_id')],
         ]);
         $duplicate = DiscountCode::query()
             ->whereRaw('LOWER(code) = ?', [strtolower($normalizedCode)])
