@@ -197,7 +197,7 @@ export function CustomerDuplicateReview({ open, onClose, onChanged, showToast }:
       aria-modal="true"
       aria-labelledby="customer-duplicate-review-title"
     >
-      <section className="max-h-[calc(100dvh-2rem)] w-full max-w-6xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
+      <section className="theme-surface max-h-[calc(100dvh-2rem)] w-full max-w-6xl overflow-y-auto rounded bg-white p-5 shadow-2xl sm:p-6">
         <div className="flex items-start justify-between gap-4">
           <div>
             <p className="text-xs font-bold uppercase tracking-widest text-[#ff641f]">Customer data quality</p>
